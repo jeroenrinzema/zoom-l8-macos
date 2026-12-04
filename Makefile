@@ -25,3 +25,14 @@ clean:
 
 $(BUILD)/l8verify: tools/l8verify.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
+
+$(BUILD)/unit_tests: tests/unit_tests.c src/l8_clock.c src/l8_ring.c src/l8_clock.h src/l8_ring.h | $(BUILD)
+	$(CC) -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ tests/unit_tests.c src/l8_clock.c src/l8_ring.c
+
+$(BUILD)/unit_tests_tsan: tests/unit_tests.c src/l8_clock.c src/l8_ring.c src/l8_clock.h src/l8_ring.h | $(BUILD)
+	$(CC) -O2 -g -Wall -Wextra -Werror -fsanitize=thread -o $@ tests/unit_tests.c src/l8_clock.c src/l8_ring.c
+
+.PHONY: test
+test: $(BUILD)/unit_tests $(BUILD)/l8verify
+	$(BUILD)/unit_tests
+	python3 tests/verify_selftest.py

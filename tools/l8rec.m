@@ -108,10 +108,16 @@ typedef struct {
 	double sumsq[L8_CAPTURE_CHANNELS];
 	uint64_t frames;
 	uint32_t low_byte_nonzero; // samples whose lowest byte is non-zero (resolution check)
+	FILE *timing;              // optional CSV of (frames_before, frames, host_time) per completion
+	uint64_t timing_frames;
 } recorder;
 
 static void on_capture(void *ctx, const int32_t *slots, uint32_t frames, uint64_t host_time) {
-	(void)host_time;
+	recorder *r0 = ctx;
+	if (r0->timing) {
+		fprintf(r0->timing, "%llu,%u,%llu\n", r0->timing_frames, frames, host_time);
+		r0->timing_frames += frames;
+	}
 	recorder *r = ctx;
 	if (atomic_load(&r->done))
 		return;
@@ -171,7 +177,7 @@ static void on_sigint(int sig) {
 
 int main(int argc, char **argv) {
 	@autoreleasepool {
-		const char *out = NULL, *all = NULL;
+		const char *out = NULL, *all = NULL, *timing = NULL;
 		double seconds = 10;
 		l8_options opt = {0};
 		recorder r = {0};
@@ -185,6 +191,8 @@ int main(int argc, char **argv) {
 				all = argv[++i];
 			else if (!strcmp(argv[i], "--takeover"))
 				takeover = true;
+			else if (!strcmp(argv[i], "--timing") && i + 1 < argc)
+				timing = argv[++i];
 			else if (!strcmp(argv[i], "--tone"))
 				r.tone = true;
 			else {
@@ -197,6 +205,10 @@ int main(int argc, char **argv) {
 			return 2;
 		}
 		r.target_frames = (uint64_t)llround(seconds * L8_SAMPLE_RATE);
+		if (timing && !(r.timing = fopen(timing, "w"))) {
+			perror("timing");
+			return 1;
+		}
 		r.stereo = wav_writer_open(out, 2, L8_SAMPLE_RATE);
 		if (all)
 			r.all = wav_writer_open(all, L8_CAPTURE_CHANNELS, L8_SAMPLE_RATE);
@@ -250,6 +262,8 @@ int main(int argc, char **argv) {
 		l8_engine_get_stats(e, &s);
 		l8_engine_close(e);
 		wav_writer_close(r.stereo);
+		if (r.timing)
+			fclose(r.timing);
 		if (r.all)
 			wav_writer_close(r.all);
 

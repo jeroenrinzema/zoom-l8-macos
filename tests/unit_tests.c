@@ -1,0 +1,201 @@
+// Deterministic unit tests for the clock (DLL/timeline) and the capture ring.
+// Build and run: make test
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/l8_clock.h"
+#include "../src/l8_ring.h"
+
+static int failures;
+#define CHECK(cond, ...)                                                                                               \
+	do {                                                                                                               \
+		if (!(cond)) {                                                                                                 \
+			failures++;                                                                                                \
+			printf("FAIL %s:%d: ", __FILE__, __LINE__);                                                                \
+			printf(__VA_ARGS__);                                                                                       \
+			printf("\n");                                                                                              \
+		}                                                                                                              \
+	} while (0)
+
+// xorshift + Box-Muller: deterministic jitter
+static uint64_t rng = 0x9E3779B97F4A7C15ull;
+static double urand(void) {
+	rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+	return (rng >> 11) * (1.0 / 9007199254740992.0);
+}
+static double gauss(void) { return sqrt(-2 * log(urand() + 1e-300)) * cos(2 * M_PI * urand()); }
+
+#define SAFETY_FRAMES 1536.0
+// Simulates a USB stream from a device whose clock runs at `rate`, delivering 32-frame
+// chunks. Completion lateness follows what was measured on the L-8 (60 s, 90k
+// completions): ~0.5 ms spread, a late tail, and rare scheduler stalls of up to 12 ms.
+// Checks lock, rate estimate and the data-availability invariant HAL relies on: at any
+// time the clock is never more than SAFETY_FRAMES ahead of the frames actually written.
+static void test_clock_tracks_device(double ppm) {
+	l8_clock c;
+	double rate = 48000.0 * (1 + ppm * 1e-6);
+	double t0 = 1000.0;
+	l8_clock_init(&c, 48000, t0);
+	double true_t = t0 + 0.5; // device starts 0.5 s after plugin init
+	int64_t written = l8_clock_begin_stream(&c, true_t + 32 / rate, 32, 0) + 32;
+	double worst_lead = -1e9, stall_until = 0;
+	uint64_t total = 32;
+	double last_zero_host = -1;
+	for (int i = 0; i < 48000 / 32 * 600; i++) { // 10 minutes
+		total += 32;
+		double ideal = true_t + total / rate;
+		double obs = ideal + 0.0005 * urand();
+		if (urand() < 0.02)
+			obs += -0.0003 * log(urand() + 1e-300); // late tail, mean 0.3 ms
+		if (urand() < 1e-4)
+			stall_until = ideal + 0.012 * urand(); // rare scheduler stall up to 12 ms
+		if (obs < stall_until)
+			obs = stall_until;
+		written += 32;
+		l8_clock_update(&c, written, obs);
+		double lead = l8_clock_tl_at(&c, obs) - (double)written;
+		// just before this completion, the previous chunk was the newest data
+		double lead_before = l8_clock_tl_at(&c, obs - 1e-6) - (double)(written - 32);
+		if (lead > worst_lead)
+			worst_lead = lead;
+		if (lead_before > worst_lead)
+			worst_lead = lead_before;
+		// zero timestamps (period 16384) must have strictly increasing host times
+		if (i % 4096 == 0) {
+			double tl_now = l8_clock_tl_at(&c, obs);
+			double k = floor(tl_now / 16384) * 16384;
+			double h = l8_clock_t_at(&c, k);
+			CHECK(h <= obs + 1e-9, "zero timestamp in the future: %f > %f", h, obs);
+			if (last_zero_host >= 0)
+				CHECK(h >= last_zero_host, "zero timestamp host time went backwards");
+			last_zero_host = h;
+		}
+	}
+	double est_ppm = (l8_clock_rate(&c) / 48000.0 - 1) * 1e6;
+	printf("clock %+.0f ppm device: estimate %+.3f ppm, worst clock lead over data %.1f frames, clamped %llu\n", ppm,
+	       est_ppm, worst_lead, (unsigned long long)c.clamped);
+	CHECK(fabs(est_ppm - ppm) < 1.0, "rate estimate off: %f vs %f ppm", est_ppm, ppm);
+	CHECK(worst_lead < SAFETY_FRAMES, "clock ran %.1f frames ahead of data (safety %f)", worst_lead, SAFETY_FRAMES);
+}
+
+// USB disappears for 5 s and comes back: the timeline must keep running across the gap,
+// the new stream must continue it (no overlap, no jump back), and the anchor must not jump.
+static void test_clock_gap_and_resume(void) {
+	l8_clock c;
+	l8_clock_init(&c, 48000, 0);
+	int64_t w = l8_clock_begin_stream(&c, 0.001, 32, 0) + 32;
+	double t = 0.001;
+	for (int i = 0; i < 48000 / 32 * 20; i++) {
+		t += 32 / 48000.0;
+		w += 32;
+		l8_clock_update(&c, w, t + 0.0001 * gauss());
+	}
+	l8_clock_end_stream(&c);
+	double before = l8_clock_tl_at(&c, t + 5.0);
+	double resume_t = t + 5.0;
+	int64_t start = l8_clock_begin_stream(&c, resume_t, 32, w);
+	double after = l8_clock_tl_at(&c, resume_t);
+	CHECK(start >= w, "new stream overlaps old data: %lld < %lld", (long long)start, (long long)w);
+	CHECK(fabs((double)(start - w) - 5.0 * 48000) < 64, "gap length wrong: %lld frames", (long long)(start - w));
+	CHECK(fabs(after - before) < 1.0, "timeline jumped by %f frames on resume", after - before);
+	printf("gap/resume: gap %lld frames (expected 240000), timeline jump %.3f frames\n", (long long)(start - w),
+	       after - before);
+}
+
+static void test_ring_basic(void) {
+	static l8_ring r;
+	l8_ring_init(&r);
+	float in[2 * 1000], out[2 * 1000];
+	for (int i = 0; i < 1000; i++)
+		in[2 * i] = (float)i, in[2 * i + 1] = (float)-i;
+	l8_ring_begin_run(&r, 5000);
+	l8_ring_write(&r, in, 1000);
+	l8_ring_read_stats st = {0};
+	l8_ring_read(&r, 5000, 1000, out, &st);
+	CHECK(!memcmp(in, out, sizeof in), "readback mismatch");
+	CHECK(st.frames_read == 1000, "frames_read %llu", (unsigned long long)st.frames_read);
+	// read spanning the end: 500 valid, 500 future
+	memset(&st, 0, sizeof st);
+	l8_ring_read(&r, 5500, 1000, out, &st);
+	CHECK(st.frames_read == 500 && st.frames_missing_future == 500, "future split %llu/%llu",
+	      (unsigned long long)st.frames_read, (unsigned long long)st.frames_missing_future);
+	CHECK(out[2 * 499] == 999 && out[2 * 500] == 0, "boundary values");
+	// gap then new run: previous run stays readable, gap is silence
+	l8_ring_begin_run(&r, 10000);
+	l8_ring_write(&r, in, 1000);
+	memset(&st, 0, sizeof st);
+	l8_ring_read(&r, 5900, 4200, (float[2 * 4200]){0}, &st);
+	CHECK(st.frames_read == 100 + 100 && st.frames_missing_gap == 4000, "gap stats read %llu gap %llu",
+	      (unsigned long long)st.frames_read, (unsigned long long)st.frames_missing_gap);
+	// overwritten data is reported as past, never returned
+	for (int k = 0; k < (int)(L8_RING_FRAMES / 1000) + 2; k++)
+		l8_ring_write(&r, in, 1000);
+	memset(&st, 0, sizeof st);
+	l8_ring_read(&r, 10000, 1000, out, &st);
+	CHECK(st.frames_missing_past == 1000, "overwritten frames returned: past=%llu", (unsigned long long)st.frames_missing_past);
+	printf("ring basic: ok\n");
+}
+
+// Concurrent writer/reader: every frame carries its own timeline position. Any value the
+// reader sees must equal the position it asked for (no duplicated or shifted frames).
+static l8_ring cring;
+static _Atomic int stop_flag;
+static void *writer(void *arg) {
+	(void)arg;
+	float buf[2 * 37];
+	int64_t pos = 1;
+	l8_ring_begin_run(&cring, pos);
+	while (!atomic_load(&stop_flag)) {
+		for (int i = 0; i < 37; i++)
+			buf[2 * i] = buf[2 * i + 1] = (float)((pos + i) % 1000000);
+		l8_ring_write(&cring, buf, 37);
+		pos += 37;
+		if (pos % 7400 == 0) { // periodic gaps
+			pos += 911;
+			l8_ring_begin_run(&cring, pos);
+		}
+	}
+	return NULL;
+}
+static void test_ring_concurrent(void) {
+	l8_ring_init(&cring);
+	pthread_t th;
+	pthread_create(&th, NULL, writer, NULL);
+	uint64_t reads = 0, bad = 0, valid = 0;
+	float out[2 * 512];
+	for (int iter = 0; iter < 400000; iter++) {
+		int64_t end = l8_ring_write_end(&cring);
+		int64_t tl = end - (int64_t)(urand() * (L8_RING_FRAMES + 4000)) + 1000; // includes future & overwritten
+		l8_ring_read(&cring, tl, 512, out, NULL);
+		for (int i = 0; i < 512; i++) {
+			float v = out[2 * i];
+			if (v == 0)
+				continue;
+			valid++;
+			if (v != (float)((tl + i) % 1000000) || out[2 * i + 1] != v)
+				bad++;
+		}
+		reads++;
+	}
+	atomic_store(&stop_flag, 1);
+	pthread_join(th, NULL);
+	printf("ring concurrent: %llu reads, %llu valid frames, %llu wrong\n", (unsigned long long)reads,
+	       (unsigned long long)valid, (unsigned long long)bad);
+	CHECK(bad == 0, "%llu frames returned at the wrong position", (unsigned long long)bad);
+	CHECK(valid > 0, "reader never saw data");
+}
+
+int main(void) {
+	test_clock_tracks_device(0);
+	test_clock_tracks_device(+100);
+	test_clock_tracks_device(-100);
+	test_clock_gap_and_resume();
+	test_ring_basic();
+	test_ring_concurrent();
+	printf(failures ? "UNIT TESTS FAILED (%d)\n" : "UNIT TESTS PASSED\n", failures);
+	return failures != 0;
+}
