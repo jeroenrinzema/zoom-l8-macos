@@ -73,6 +73,8 @@ l8_engine *l8_engine_open(const l8_options *opt, const l8_callbacks *cb, int32_t
 uint32_t l8_engine_sample_rate(l8_engine *e);
 int32_t l8_engine_start(l8_engine *e);
 void l8_engine_stop(l8_engine *e);
+// Test hook: abort the IN pipe while streaming, which ends the stream with an error event.
+void l8_engine_inject_fault(l8_engine *e);
 void l8_engine_close(l8_engine *e);
 void l8_engine_get_stats(l8_engine *e, l8_stats *out);
 

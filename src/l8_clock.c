@@ -10,6 +10,15 @@
 // stalls are always late). Earlier-than-predicted errors this large cannot come from
 // scheduling and are clamped instead, so a genuine phase step is still followed slowly.
 #define L8_DLL_STALL_S 0.0015
+// A lateness that persists this many consecutive completions (~100 ms) is not a stall but
+// a real offset between clock and data (e.g. after a stream restart). The loop then
+// re-anchors its phase to the data; otherwise it could lock itself out for good.
+#define L8_DLL_RESYNC_RUN 150
+// Early completions (data ahead of the clock) are harmless; they pull the phase at most
+// this fast and never touch the rate estimate, so a burst cannot wind the rate up.
+#define L8_DLL_EARLY_SLEW 1000e-6
+// The L-8 clock is within ~1 ppm of the host clock; never let the estimate wander further.
+#define L8_DLL_MAX_PPM 300e-6
 
 typedef struct {
 	double anchor_tl, anchor_t, period;
@@ -47,7 +56,10 @@ void l8_clock_init(l8_clock *c, double rate, double now_s) {
 	c->updates = 0;
 	c->locked = false;
 	c->max_abs_err = 0;
-	c->clamped = 0;
+	c->late_run = 0;
+	atomic_store(&c->skipped_late, 0);
+	atomic_store(&c->early, 0);
+	atomic_store(&c->resyncs, 0);
 	write_snap(c, 0, now_s, c->nominal_period);
 }
 
@@ -70,6 +82,7 @@ int64_t l8_clock_begin_stream(l8_clock *c, double t, uint32_t frames, int64_t mi
 		start = min_tl;
 	c->locked = true;
 	c->updates = 0;
+	c->late_run = 0;
 	// Anchor at the exact placement (moves the free-running anchor by < 1 frame unless
 	// the start had to be pushed past already-written data).
 	snap s = read_snap(c);
@@ -88,22 +101,30 @@ void l8_clock_update(l8_clock *c, int64_t end_tl, double t) {
 	double err = t - predicted;
 	if (fabs(err) > c->max_abs_err)
 		c->max_abs_err = fabs(err);
+	double dt = frames * s.period;
 	if (err > L8_DLL_STALL_S) {
-		c->clamped++;
-		return; // keep the anchor; the next on-time completion is measured against it
+		atomic_fetch_add_explicit(&c->skipped_late, 1, memory_order_relaxed);
+		if (++c->late_run >= L8_DLL_RESYNC_RUN) {
+			// Persistent: the clock runs ahead of the data. Re-anchor on this completion.
+			atomic_fetch_add_explicit(&c->resyncs, 1, memory_order_relaxed);
+			c->late_run = 0;
+			write_snap(c, (double)end_tl, t, s.period);
+		}
+		return; // a stall: keep the anchor, the next on-time completion is measured against it
 	}
+	c->late_run = 0;
 	if (err < -L8_DLL_STALL_S) {
-		c->clamped++;
-		err = -L8_DLL_STALL_S;
+		atomic_fetch_add_explicit(&c->early, 1, memory_order_relaxed);
+		double slew = L8_DLL_EARLY_SLEW * dt;
+		write_snap(c, (double)end_tl, predicted - slew, s.period);
+		return;
 	}
 	// Second-order DLL; gains scaled by the time this update covers.
-	double dt = frames * s.period;
 	double w = 2 * M_PI * c->bandwidth_hz * dt;
 	double b = sqrt(2) * w, cc = w * w;
 	double new_t = predicted + b * err;
 	double new_period = s.period + cc * err / frames;
-	// The L-8 is specified at 48 kHz; never let noise push the estimate beyond ±0.1 %.
-	double lo = c->nominal_period * 0.999, hi = c->nominal_period * 1.001;
+	double lo = c->nominal_period * (1 - L8_DLL_MAX_PPM), hi = c->nominal_period * (1 + L8_DLL_MAX_PPM);
 	if (new_period < lo)
 		new_period = lo;
 	if (new_period > hi)

@@ -31,8 +31,8 @@ def write_wav(path, frames):
         f.write(b"data" + struct.pack("<I", len(data)) + data)
 
 
-def verify(path):
-    r = subprocess.run([VERIFY, path, "--tone", f"0:{L_HZ}", "--tone", f"1:{R_HZ}"],
+def verify(path, extra=()):
+    r = subprocess.run([VERIFY, path, "--tone", f"0:{L_HZ}", "--tone", f"1:{R_HZ}", *extra],
                        capture_output=True, text=True)
     return r.returncode, r.stdout
 
@@ -49,12 +49,29 @@ def main():
         "swapped_channels": ([(r, l) for l, r in base], 1),
         "no_tone_noise": ([((i * 7919) % 2001 - 1000, (i * 104729) % 2001 - 1000) for i in range(RATE * 4)], 1),
     }
+    gap = base[:cut] + [(0, 0)] * 4800 + base[cut + 4800:]  # 100 ms deliberate gap
+    far = RATE * 3 + 77
+    gap_cases = {
+        "expected_gap": (gap, ["--expect-gaps", "1", "--max-gap-ms", "250"], 0),
+        "gap_too_long": (gap, ["--expect-gaps", "1", "--max-gap-ms", "50"], 1),
+        "unexpected_second_gap": (gap[:far] + [(0, 0)] * 960 + gap[far:], ["--expect-gaps", "1", "--max-gap-ms", "250"], 1),
+        "gap_plus_dropped_frame": (gap[:far] + gap[far + 1:], ["--expect-gaps", "1", "--max-gap-ms", "250"], 1),
+    }
     failures = 0
     with tempfile.TemporaryDirectory() as d:
         for name, (frames, want) in cases.items():
             p = os.path.join(d, name + ".wav")
             write_wav(p, frames)
             rc, out = verify(p)
+            ok = rc == want
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} {name}: exit {rc} (want {want})")
+            if not ok:
+                print(out)
+        for name, (frames, extra, want) in gap_cases.items():
+            p = os.path.join(d, name + ".wav")
+            write_wav(p, frames)
+            rc, out = verify(p, extra)
             ok = rc == want
             failures += not ok
             print(f"{'ok  ' if ok else 'FAIL'} {name}: exit {rc} (want {want})")

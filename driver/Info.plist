@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>ZoomL8</string>
+	<key>CFBundleIdentifier</key>
+	<string>nl.jeroenrinzema.zoom-l8.driver</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Zoom L-8 (zoom-l8-macos)</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>VERSION</string>
+	<key>CFBundleVersion</key>
+	<string>VERSION</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>D4D5F354-A240-485C-B348-0A04A8760781</key>
+		<string>ZoomL8_Create</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>D4D5F354-A240-485C-B348-0A04A8760781</string>
+		</array>
+	</dict>
+	<!-- The plug-in runs sandboxed; these are the IOKit user clients it may open:
+	     IOUSBHost.framework (interfaces, and the device for re-enumeration on takeover)
+	     plus the IOUSBLib names. -->
+	<key>AudioServerPlugIn_IOKitUserClients</key>
+	<array>
+		<string>AppleUSBHostFrameworkInterfaceClient</string>
+		<string>AppleUSBHostFrameworkDeviceClient</string>
+		<string>AppleUSBHostInterfaceUserClient</string>
+		<string>AppleUSBHostDeviceUserClient</string>
+		<string>IOUSBInterfaceUserClientV3</string>
+		<string>IOUSBDeviceUserClientV2</string>
+	</array>
+</dict>
+</plist>

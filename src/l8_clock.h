@@ -29,7 +29,11 @@ typedef struct {
 	uint64_t updates;
 	bool locked; // a USB stream is feeding the loop
 	double max_abs_err; // largest phase error seen since reset (seconds), diagnostics
-	uint64_t clamped;   // updates whose error was clamped (outliers)
+	uint32_t late_run;  // consecutive late outliers
+	// diagnostics (atomic: read from other threads)
+	_Atomic uint64_t skipped_late;  // completions skipped as scheduling stalls
+	_Atomic uint64_t early;         // completions earlier than the loop allows (data ahead)
+	_Atomic uint64_t resyncs;       // phase re-anchors after a persistent offset
 } l8_clock;
 
 void l8_clock_init(l8_clock *c, double rate, double now_s);

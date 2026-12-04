@@ -1,6 +1,11 @@
 // l8verify: verify a recording that carries known continuous sine tones.
 //
 //   l8verify file.wav --tone CH:HZ [--tone CH:HZ ...] [--min-dbfs -40] [--max-events 50]
+//            [--expect-gaps N --max-gap-ms MS]
+//
+// --expect-gaps: the recording contains exactly N deliberate interruptions (e.g. forced
+// USB losses). Each must be a clean silence of at most MS milliseconds; discontinuities
+// within two blocks of a gap edge belong to that gap; anything else still fails.
 //
 // For each listed channel the tone is fitted per 10 ms block (least squares on
 // sin/cos at the nominal frequency, indexed by the global sample position). From that:
@@ -32,6 +37,7 @@ typedef struct {
 	double amp_sum;
 	double *amps;      // per-block amplitude (for median)
 	double *phases;    // per-block phase
+	uint8_t *flags;    // per-block: 1 = discontinuity, 2 = phase step
 	size_t cap;
 	double first_tone_s;
 	double resid_rms_sum;
@@ -135,7 +141,8 @@ int main(int argc, char **argv) {
 		return 2;
 	}
 	tone_t tones[MAX_TONES];
-	int nt = 0, max_events = 50;
+	int nt = 0, max_events = 50, expect_gaps = 0;
+	double max_gap_ms = 0;
 	double min_dbfs = -40;
 	for (int i = 2; i < argc; i++) {
 		if (!strcmp(argv[i], "--tone") && i + 1 < argc && nt < MAX_TONES) {
@@ -146,6 +153,10 @@ int main(int argc, char **argv) {
 			nt++;
 		} else if (!strcmp(argv[i], "--min-dbfs") && i + 1 < argc) {
 			min_dbfs = atof(argv[++i]);
+		} else if (!strcmp(argv[i], "--expect-gaps") && i + 1 < argc) {
+			expect_gaps = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--max-gap-ms") && i + 1 < argc) {
+			max_gap_ms = atof(argv[++i]);
 		} else if (!strcmp(argv[i], "--max-events") && i + 1 < argc) {
 			max_events = atoi(argv[++i]);
 		} else {
@@ -242,7 +253,9 @@ int main(int argc, char **argv) {
 				T->cap = T->cap ? T->cap * 2 : 4096;
 				T->amps = realloc(T->amps, T->cap * sizeof(double));
 				T->phases = realloc(T->phases, T->cap * sizeof(double));
+				T->flags = realloc(T->flags, T->cap);
 			}
+			T->flags[T->blocks] = 0;
 			T->amps[T->blocks] = amp;
 			T->phases[T->blocks] = ph;
 			T->blocks++;
@@ -266,6 +279,7 @@ int main(int argc, char **argv) {
 			// A clean tone leaves only noise; a discontinuity leaves a spike. Threshold: 2% of amplitude.
 			if (!boundary && rmax > 0.02 * amp) {
 				T->glitch_blocks++;
+				T->flags[T->blocks - 1] |= 1;
 				if (events < max_events) {
 					printf("event ch%d t=%.5fs discontinuity residual=%.1f dB rel tone\n", T->ch,
 					       (double)(pos + rmax_k) / w.rate, 20 * log10(rmax / amp));
@@ -277,6 +291,7 @@ int main(int argc, char **argv) {
 				// slow drift moves phase by far less than 0.05 rad per 10 ms block
 				if (fabs(dp) > 0.05) {
 					T->phase_steps++;
+					T->flags[T->blocks - 1] |= 2;
 					if (events < max_events) {
 						printf("event ch%d t=%.3fs phase step %.3f rad (~%+.2f samples)\n", T->ch, (double)pos / w.rate, dp,
 						       -dp / (2 * M_PI * T->hz / w.rate));
@@ -349,19 +364,46 @@ int main(int argc, char **argv) {
 			printf("FAIL ch%d: tone %.1f Hz is strongest on ch%d (channel order)\n", T->ch, T->hz, best);
 			fail = 1;
 		}
-		// silence after the tone first appeared counts as a dropout
+		// Silence after the tone first appeared is a gap (dropout). Discontinuities within
+		// two blocks of a gap edge are part of that gap.
 		uint64_t lead = T->first_tone_s >= 0 ? (uint64_t)(T->first_tone_s * w.rate / BLOCK) : T->blocks;
-		uint64_t silent_after = 0;
-		for (uint64_t i = lead; i < T->blocks; i++)
-			silent_after += T->amps[i] < min_amp;
-		if (silent_after || T->glitch_blocks || T->phase_steps) {
-			printf("FAIL ch%d: %llu silent blocks after start, %llu discontinuities, %llu phase steps\n", T->ch,
-			       (unsigned long long)silent_after, (unsigned long long)T->glitch_blocks,
-			       (unsigned long long)T->phase_steps);
+		uint8_t *near_gap = calloc(T->blocks + 1, 1);
+		int gaps = 0, long_gaps = 0;
+		double longest_ms = 0;
+		for (uint64_t i = lead; i < T->blocks;) {
+			if (T->amps[i] >= min_amp) {
+				i++;
+				continue;
+			}
+			uint64_t j = i;
+			while (j < T->blocks && T->amps[j] < min_amp)
+				j++;
+			double ms = (double)(j - i) * BLOCK * 1000.0 / w.rate;
+			printf("gap ch%d t=%.3fs duration=%.0f ms\n", T->ch, (double)i * BLOCK / w.rate, ms);
+			gaps++;
+			if (ms > longest_ms)
+				longest_ms = ms;
+			if (ms > max_gap_ms)
+				long_gaps++;
+			for (uint64_t k = i >= 2 ? i - 2 : 0; k < j + 2 && k < T->blocks; k++)
+				near_gap[k] = 1;
+			i = j;
+		}
+		uint64_t unexplained = 0;
+		for (uint64_t i = 0; i < T->blocks; i++)
+			if (T->flags[i] && !near_gap[i])
+				unexplained++;
+		free(near_gap);
+		printf("  gaps=%d (expected %d) longest_gap_ms=%.0f unexplained_discontinuities=%llu\n", gaps, expect_gaps,
+		       longest_ms, (unsigned long long)unexplained);
+		if (gaps != expect_gaps || long_gaps || unexplained) {
+			printf("FAIL ch%d: %d gaps (expected %d, %d longer than %.0f ms), %llu discontinuities outside gaps\n", T->ch,
+			       gaps, expect_gaps, long_gaps, max_gap_ms, (unsigned long long)unexplained);
 			fail = 1;
 		}
 		free(T->amps);
 		free(T->phases);
+		free(T->flags);
 	}
 	printf("%s\n", fail ? "RESULT FAIL" : "RESULT PASS");
 	fclose(w.f);

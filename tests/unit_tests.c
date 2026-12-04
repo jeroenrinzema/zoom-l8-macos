@@ -77,7 +77,7 @@ static void test_clock_tracks_device(double ppm) {
 	}
 	double est_ppm = (l8_clock_rate(&c) / 48000.0 - 1) * 1e6;
 	printf("clock %+.0f ppm device: estimate %+.3f ppm, worst clock lead over data %.1f frames, clamped %llu\n", ppm,
-	       est_ppm, worst_lead, (unsigned long long)c.clamped);
+	       est_ppm, worst_lead, (unsigned long long)c.skipped_late);
 	CHECK(fabs(est_ppm - ppm) < 1.0, "rate estimate off: %f vs %f ppm", est_ppm, ppm);
 	CHECK(worst_lead < SAFETY_FRAMES, "clock ran %.1f frames ahead of data (safety %f)", worst_lead, SAFETY_FRAMES);
 }
@@ -104,6 +104,49 @@ static void test_clock_gap_and_resume(void) {
 	CHECK(fabs(after - before) < 1.0, "timeline jumped by %f frames on resume", after - before);
 	printf("gap/resume: gap %lld frames (expected 240000), timeline jump %.3f frames\n", (long long)(start - w),
 	       after - before);
+}
+
+// A restarted stream can begin with a burst of buffered chunks (all completing at once)
+// and then continue in real time, or begin early and then lag. Either way the rate
+// estimate must stay put and the clock must end up no further ahead of the data than
+// the safety offset allows, within a bounded time.
+static void test_clock_restart(int burst_chunks, double late_offset_s) {
+	l8_clock c;
+	l8_clock_init(&c, 48000, 0);
+	double t = 0.001;
+	int64_t w = l8_clock_begin_stream(&c, t, 32, 0) + 32;
+	for (int i = 0; i < 48000 / 32 * 30; i++) { // 30 s steady state
+		t += 32 / 48000.0;
+		w += 32;
+		l8_clock_update(&c, w, t + 0.0004 * urand());
+	}
+	double rate_before = l8_clock_rate(&c);
+	l8_clock_end_stream(&c);
+	t += 0.3; // stream down for 300 ms
+	w = l8_clock_begin_stream(&c, t, 32, w) + 32;
+	for (int i = 0; i < burst_chunks; i++) { // burst: buffered chunks complete immediately
+		w += 32;
+		l8_clock_update(&c, w, t + 0.00001 * i);
+	}
+	// then real time, optionally with every completion later than the first one implied
+	double worst_lead_after_1s = -1e9;
+	double t_rt = t + late_offset_s;
+	for (int i = 0; i < 48000 / 32 * 60; i++) {
+		t_rt += 32 / 48000.0;
+		w += 32;
+		double obs = t_rt + 0.0004 * urand();
+		l8_clock_update(&c, w, obs);
+		double lead = l8_clock_tl_at(&c, obs - 1e-6) - (double)(w - 32);
+		if (t_rt - t > 1.0 && lead > worst_lead_after_1s)
+			worst_lead_after_1s = lead;
+	}
+	double drift_ppm = (l8_clock_rate(&c) / rate_before - 1) * 1e6;
+	printf("restart burst=%d late=%.0f ms: rate change %+.2f ppm, worst clock lead after 1 s %.1f frames, early %llu, "
+	       "resyncs %llu\n",
+	       burst_chunks, late_offset_s * 1000, drift_ppm, worst_lead_after_1s, (unsigned long long)c.early,
+	       (unsigned long long)c.resyncs);
+	CHECK(fabs(drift_ppm) < 2, "rate wound up by %.1f ppm after restart", drift_ppm);
+	CHECK(worst_lead_after_1s < SAFETY_FRAMES, "clock %.1f frames ahead of data after restart", worst_lead_after_1s);
 }
 
 static void test_ring_basic(void) {
@@ -194,6 +237,9 @@ int main(void) {
 	test_clock_tracks_device(+100);
 	test_clock_tracks_device(-100);
 	test_clock_gap_and_resume();
+	test_clock_restart(40, 0);      // burst of 40 buffered chunks, then real time
+	test_clock_restart(0, 0.020);   // data consistently 20 ms later than the first completion implied
+	test_clock_restart(64, 0.050);  // both
 	test_ring_basic();
 	test_ring_concurrent();
 	printf(failures ? "UNIT TESTS FAILED (%d)\n" : "UNIT TESTS PASSED\n", failures);

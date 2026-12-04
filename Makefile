@@ -36,3 +36,24 @@ $(BUILD)/unit_tests_tsan: tests/unit_tests.c src/l8_clock.c src/l8_ring.c src/l8
 test: $(BUILD)/unit_tests $(BUILD)/l8verify
 	$(BUILD)/unit_tests
 	python3 tests/verify_selftest.py
+
+# --- Core Audio driver bundle -------------------------------------------------------
+VERSION := $(shell git describe --always --dirty 2>/dev/null || echo dev)
+DRIVER  := $(BUILD)/ZoomL8.driver
+DRIVER_SRC := src/l8_plugin.c src/l8_device.m src/l8_engine.m src/l8_clock.c src/l8_ring.c
+DRIVER_HDR := src/l8_device.h src/l8_engine.h src/l8_clock.h src/l8_ring.h
+SIGN_ID ?= -
+
+.PHONY: driver
+driver: $(DRIVER)/Contents/MacOS/ZoomL8
+
+$(DRIVER)/Contents/MacOS/ZoomL8: $(DRIVER_SRC) $(DRIVER_HDR) driver/Info.plist | $(BUILD)
+	rm -rf $(DRIVER)
+	mkdir -p $(DRIVER)/Contents/MacOS
+	sed 's/VERSION/$(VERSION)/g' driver/Info.plist > $(DRIVER)/Contents/Info.plist
+	$(CC) $(OBJCFLAGS) -bundle -o $@ $(DRIVER_SRC) \
+		-framework CoreAudio -framework CoreFoundation $(FRAMEWORKS)
+	codesign --force --sign "$(SIGN_ID)" --timestamp=none $(DRIVER)
+
+$(BUILD)/halhost: tests/halhost.m src/wav_writer.c src/wav_writer.h | $(BUILD)
+	$(CC) $(OBJCFLAGS) -o $@ tests/halhost.m src/wav_writer.c -framework CoreAudio $(FRAMEWORKS)

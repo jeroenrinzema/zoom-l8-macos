@@ -178,6 +178,7 @@ static void on_sigint(int sig) {
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		const char *out = NULL, *all = NULL, *timing = NULL;
+		double restart_at = -1; // diagnostic: stop and restart the stream on the same interfaces
 		double seconds = 10;
 		l8_options opt = {0};
 		recorder r = {0};
@@ -191,6 +192,8 @@ int main(int argc, char **argv) {
 				all = argv[++i];
 			else if (!strcmp(argv[i], "--takeover"))
 				takeover = true;
+			else if (!strcmp(argv[i], "--restart-at") && i + 1 < argc)
+				restart_at = atof(argv[++i]);
 			else if (!strcmp(argv[i], "--timing") && i + 1 < argc)
 				timing = argv[++i];
 			else if (!strcmp(argv[i], "--tone"))
@@ -247,6 +250,13 @@ int main(int argc, char **argv) {
 		double first_audio_ms = -1;
 		while (!atomic_load(&r.done) && !atomic_load(&interrupted)) {
 			usleep(20000);
+			if (restart_at >= 0 && (double)(mach_absolute_time() - t0) / 24e6 >= restart_at) {
+				restart_at = -1;
+				l8_engine_stop(e);
+				fprintf(stderr, "restart: stopped, restarting\n");
+				int32_t rerr = l8_engine_start(e);
+				fprintf(stderr, "restart: start -> 0x%x\n", rerr);
+			}
 			if (first_audio_ms < 0) {
 				l8_stats s;
 				l8_engine_get_stats(e, &s);

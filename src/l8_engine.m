@@ -314,6 +314,11 @@ void l8_engine_stop(l8_engine *e) {
 	});
 }
 
+void l8_engine_inject_fault(l8_engine *e) {
+	NSError *error = nil;
+	[e->in_pipe abortWithOption:IOUSBHostAbortOptionAsynchronous error:&error];
+}
+
 void l8_engine_close(l8_engine *e) {
 	if (!e)
 		return;
