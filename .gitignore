@@ -1,0 +1,9 @@
+build/
+recordings/
+*.wav
+*.raw
+*.ips
+*.mobileprovision
+*.provisionprofile
+.DS_Store
+local/

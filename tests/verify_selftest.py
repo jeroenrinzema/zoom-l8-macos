@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Self-test for build/l8verify: it must pass a clean two-tone recording and fail
+every corrupted variant (dropped frame, duplicated frame, gap, silence, swapped
+channels, missing tone). Uses only the standard library."""
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+RATE = 48000
+L_HZ, R_HZ = 997.0, 1499.0
+VERIFY = os.path.join(os.path.dirname(__file__), "..", "build", "l8verify")
+
+
+def tone(n, start=0):
+    out = []
+    for i in range(start, start + n):
+        out.append((int(0.1 * 2147483647 * math.sin(2 * math.pi * L_HZ * i / RATE)),
+                    int(0.1 * 2147483647 * math.sin(2 * math.pi * R_HZ * i / RATE))))
+    return out
+
+
+def write_wav(path, frames):
+    data = b"".join(struct.pack("<ii", l, r) for l, r in frames)
+    fmt = struct.pack("<HHIIHH", 1, 2, RATE, RATE * 8, 8, 32)
+    with open(path, "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", 4 + 8 + len(fmt) + 8 + len(data)) + b"WAVE")
+        f.write(b"fmt " + struct.pack("<I", len(fmt)) + fmt)
+        f.write(b"data" + struct.pack("<I", len(data)) + data)
+
+
+def verify(path):
+    r = subprocess.run([VERIFY, path, "--tone", f"0:{L_HZ}", "--tone", f"1:{R_HZ}"],
+                       capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def main():
+    base = tone(RATE * 4)
+    cut = RATE * 2 + 123
+    cases = {
+        "clean": (base, 0),
+        "dropped_frame": (base[:cut] + base[cut + 1:], 1),
+        "duplicated_frame": (base[:cut] + [base[cut]] + base[cut:], 1),
+        "zero_gap_10ms": (base[:cut] + [(0, 0)] * 480 + base[cut:], 1),
+        "silence_1s": (base[:cut] + [(0, 0)] * RATE + base[cut + RATE:], 1),
+        "swapped_channels": ([(r, l) for l, r in base], 1),
+        "no_tone_noise": ([((i * 7919) % 2001 - 1000, (i * 104729) % 2001 - 1000) for i in range(RATE * 4)], 1),
+    }
+    failures = 0
+    with tempfile.TemporaryDirectory() as d:
+        for name, (frames, want) in cases.items():
+            p = os.path.join(d, name + ".wav")
+            write_wav(p, frames)
+            rc, out = verify(p)
+            ok = rc == want
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} {name}: exit {rc} (want {want})")
+            if not ok:
+                print(out)
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()
