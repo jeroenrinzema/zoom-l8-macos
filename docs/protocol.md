@@ -23,7 +23,7 @@ Clock source 0x28 is an internal programmable clock (`bmAttributes` 0x03); frequ
 - Select alt 3 (32-bit) on interfaces 1 and 2. Bulk transfers carry frames of **32 slots × 4 bytes, S32LE** (128 bytes); a 512-byte packet holds 4 frames.
 - Capture slots: 0 Master L, 1 Master R, 2..11 the per-channel recording signals, 12..31 unused.
   - Verified: slots 8, 9, 10, 11 carry USB returns 1, 2, 3, 4 bit-exactly (−20.00 dBFS in, −20.00 dBFS out, crosstalk below −200 dB) in this unit's current mixer configuration.
-  - **Not yet verified:** that slot 0 is Master *left* and slot 1 Master *right*. During testing L and R were bit-identical because the mix was centered; a panned physical source is needed.
+  - Verified with all faders at 0 dB: a 997 Hz tone on USB 1 arrives on slot 0 (Master L) and a 1499 Hz tone on USB 2 on slot 1 (Master R), each at −20.25 dBFS (sent at −20.00), with no detectable leakage into the other side (below the verifier's −47 dB floor). The mixer meters showed the tones too (confirmed by the user).
 - Playback slots: 0..3 = USB 1..4.
 - Samples use all 32 bits (low bytes are non-zero), not 24-bit-in-32.
 - The engine keeps an OUT stream running while capturing (zeros when there is nothing to play), as the upstream driver does. Whether IN streams without OUT has not been tested.
@@ -32,8 +32,8 @@ Clock source 0x28 is an internal programmable clock (`bmAttributes` 0x03); frequ
 
 `GET CUR` on the clock source: `bmRequestType 0xA1, bRequest 0x01, wValue 0x0100, wIndex 0x2800, wLength 4` returns a little-endian `uint32` rate. Verified to return 48000 while the mixer is set to 48 kHz.
 
-## Measured (direct capture, `l8rec`, 10 s)
+## Measured (direct capture, `l8rec`)
 
-- 480,000 frames, 0 IN errors and 0 OUT errors, first audio 6.4 ms after start.
+- 30 s Master capture: 1,440,000 frames, 0 IN errors and 0 OUT errors, first audio 4.9 ms after start; `l8verify` on Master L/R: PASS (no dropouts, discontinuities or phase steps).
 - `l8verify` on the USB-return loop tones: no discontinuities, no phase steps, 0.000 ppm (tone source and capture share the L-8 clock).
 - Host-clock rate over 10 s: 47,995 Hz. This includes start-up jitter; long-run drift is measured in the 3-hour test.

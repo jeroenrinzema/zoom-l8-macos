@@ -333,14 +333,15 @@ int main(int argc, char **argv) {
 		for (uint64_t i = 0; i < 10ull * w.rate / BLOCK && i < T->blocks; i++)
 			nb++;
 		printf("  presence (first 10 s):");
-		int best = -1;
-		for (int c = 0; c < nch; c++) {
-			double lvl = 20 * log10(cross[t][c] / (nb ? nb : 1) + 1e-12);
-			printf(" ch%d=%.1f", c, lvl);
-			if (best < 0 || cross[t][c] > cross[t][best])
-				best = c;
-		}
+		for (int c = 0; c < nch; c++)
+			printf(" ch%d=%.1f", c, 20 * log10(cross[t][c] / (nb ? nb : 1) + 1e-12));
 		printf("\n");
+		// Channel order: among the channels under test, this tone must be strongest on its own.
+		// (The same source may legitimately appear on other channels, e.g. a pre-fader send.)
+		int best = T->ch;
+		for (int u = 0; u < nt; u++)
+			if (tones[u].ch < nch && cross[t][tones[u].ch] > cross[t][best])
+				best = tones[u].ch;
 		if (amp_med < min_amp) {
 			printf("FAIL ch%d: tone %.1f Hz not present (wrong source or silent)\n", T->ch, T->hz);
 			fail = 1;

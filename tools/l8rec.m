@@ -5,7 +5,7 @@
 //   --takeover  for use while Zoom's driver holds the streaming interfaces: re-enumerate
 //               the L-8, claim the interfaces as soon as they reappear, and re-enumerate
 //               again afterwards so Zoom's driver gets them back.
-//   --tone      send test tones to USB returns 1..4 (997, 1499, 2003, 2503 Hz, -20 dBFS)
+//   --tone      send test tones to USB returns 1/2 (997 Hz, 1499 Hz, -20 dBFS)
 //   --all       additionally write all 12 capture channels
 #import <Foundation/Foundation.h>
 #import <IOUSBHost/IOUSBHost.h>
@@ -93,7 +93,8 @@ static l8_engine *open_after_reenumerate(const l8_options *opt, const l8_callbac
 	return NULL;
 }
 
-static const double tone_hz[L8_PLAYBACK_CHANNELS] = {997, 1499, 2003, 2503};
+// USB 1/2 only: USB 3/4 also reach Master through another stereo channel and would mask glitches.
+static const double tone_hz[2] = {997, 1499};
 
 typedef struct {
 	wav_writer *stereo;
@@ -148,7 +149,7 @@ static void on_playback(void *ctx, int32_t *slots, uint32_t frames) {
 	if (!r->tone)
 		return;
 	for (uint32_t f = 0; f < frames; f++, r->tone_pos++)
-		for (int c = 0; c < L8_PLAYBACK_CHANNELS; c++)
+		for (int c = 0; c < 2; c++)
 			slots[(size_t)f * L8_SLOTS + c] =
 			    (int32_t)(0.1 * 2147483647.0 * sin(2.0 * M_PI * tone_hz[c] * (double)r->tone_pos / L8_SAMPLE_RATE));
 }
