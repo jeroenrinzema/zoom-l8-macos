@@ -18,9 +18,10 @@ through the mixer hardware. `build/l8verify` fits both tones every 10 ms and fai
 
 | Level | What runs | What it proves |
 |---|---|---|
-| Unit (simulated) | `make test`: clock (DLL) and ring with deterministic jitter models, under ASan/UBSan and TSan | Clock tracking ±100 ppm, stall and burst handling, gap/resume continuity, lock-free ring correctness |
+| Unit (simulated) | `make test`: clock (DLL), capture ring and playback path with deterministic jitter models, under ASan/UBSan and TSan | Clock tracking ±100 ppm, stall and burst handling, gap/resume continuity, lock-free ring correctness; playback ring never replays old audio and goes silent at once on stop; OUT queue depth changes without gaps, fill position recovers from underruns and clock steps |
 | Driver on hardware, test host | `tests/stress.sh`: `tests/halhost.m` loads the real `ZoomL8.driver` binary and calls it the way coreaudiod does, against the real L-8 | Driver logic, USB engine, recovery, concurrency. **Not** coreaudiod's sandbox or real HAL scheduling |
 | Installed in coreaudiod with OBS | `tests/obs/cycles.mjs` (restart cycles), QuickTime tests, 3-hour recording | The release criterion |
+| Installed, output devices | `build/l8loop`: plays tones into the outputs and records them back through the L-8's USB returns (Multitrack channels 9–12) | Output level, continuity, channel order (with `l8verify`) and latency |
 
 ## Results so far
 

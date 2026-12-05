@@ -8,6 +8,8 @@
 #include <os/log.h>
 #include <stdatomic.h>
 
+#include "l8_playback.h"
+
 #define L8_ALT_32BIT 3
 #define L8_EP_OUT 0x01
 #define L8_EP_IN 0x82
@@ -38,6 +40,10 @@ struct l8_engine {
 	dispatch_semaphore_t drained;
 	l8_stats stats; // mutated on queue only
 	_Atomic bool died;
+	// OUT buffers not queued at the controller, as indexes into out_bufs (queue only)
+	uint32_t *out_idle;
+	uint32_t out_idle_n;
+	uint32_t out_pending; // OUT transfers submitted and not yet completed (queue only)
 };
 
 static int32_t ns_error_code(NSError *err) { return err ? (int32_t)err.code : kIOReturnError; }
@@ -157,7 +163,7 @@ static void stream_died(l8_engine *e, IOReturn status) {
 }
 
 static bool submit_in(l8_engine *e, NSMutableData *buf);
-static bool submit_out(l8_engine *e, NSMutableData *buf);
+static bool submit_out(l8_engine *e, uint32_t i);
 
 static bool submit_in(l8_engine *e, NSMutableData *buf) {
 	atomic_fetch_add(&e->pending, 1);
@@ -203,10 +209,27 @@ static bool submit_in(l8_engine *e, NSMutableData *buf) {
 static void fill_out(l8_engine *e, NSMutableData *buf) {
 	memset(buf.mutableBytes, 0, buf.length);
 	if (e->cb.playback)
-		e->cb.playback(e->cb.ctx, buf.mutableBytes, (uint32_t)(buf.length / L8_FRAME_BYTES));
+		e->cb.playback(e->cb.ctx, buf.mutableBytes, (uint32_t)(buf.length / L8_FRAME_BYTES),
+		               e->out_pending * e->opt.frames_per_xfer);
 }
 
-static bool submit_out(l8_engine *e, NSMutableData *buf) {
+static uint32_t out_target(l8_engine *e) {
+	uint32_t n = e->cb.out_depth ? e->cb.out_depth(e->cb.ctx) : e->opt.in_flight;
+	return n < 1 ? 1 : n > e->opt.in_flight ? e->opt.in_flight : n;
+}
+
+// Fill and queue up to n idle OUT buffers (queue only).
+static void submit_idle_out(l8_engine *e, uint32_t n) {
+	while (n-- > 0 && e->out_idle_n > 0) {
+		uint32_t i = e->out_idle[--e->out_idle_n];
+		fill_out(e, e->out_bufs[i]);
+		if (!submit_out(e, i))
+			break;
+	}
+}
+
+static bool submit_out(l8_engine *e, uint32_t i) {
+	NSMutableData *buf = e->out_bufs[i];
 	atomic_fetch_add(&e->pending, 1);
 	NSError *error = nil;
 	BOOL ok = [e->out_pipe enqueueIORequestWithData:buf
@@ -214,6 +237,7 @@ static bool submit_out(l8_engine *e, NSMutableData *buf) {
 	                                          error:&error
 	                              completionHandler:^(IOReturn status, NSUInteger bytes) {
 	                                l8_stats *s = &e->stats;
+	                                e->out_pending--;
 	                                s->out_transfers++;
 	                                s->last_out_status = status;
 	                                if (status != kIOReturnSuccess) {
@@ -225,8 +249,11 @@ static bool submit_out(l8_engine *e, NSMutableData *buf) {
 	                                }
 	                                s->frames_out += bytes / L8_FRAME_BYTES;
 	                                if (atomic_load(&e->running)) {
-		                                fill_out(e, buf);
-		                                submit_out(e, buf);
+		                                // The buffer is idle now; refill it (and grow the queue) only
+		                                // while the queue is below the depth asked for.
+		                                e->out_idle[e->out_idle_n++] = i;
+		                                submit_idle_out(
+		                                    e, l8_out_submit_count(e->out_pending, out_target(e), e->out_idle_n));
 	                                }
 	                                request_done(e);
 	                              }];
@@ -234,6 +261,8 @@ static bool submit_out(l8_engine *e, NSMutableData *buf) {
 		atomic_fetch_sub(&e->pending, 1);
 		os_log_error(l8_log(), "enqueue OUT failed: %{public}@", error);
 		stream_died(e, ns_error_code(error));
+	} else {
+		e->out_pending++;
 	}
 	return ok;
 }
@@ -276,13 +305,15 @@ int32_t l8_engine_start(l8_engine *e) {
 	  }
 	  while (dispatch_semaphore_wait(e->drained, DISPATCH_TIME_NOW) == 0) {
 	  }
+	  free(e->out_idle);
+	  e->out_idle = calloc(e->opt.in_flight, sizeof *e->out_idle);
+	  e->out_idle_n = 0;
+	  e->out_pending = 0;
+	  for (uint32_t i = e->opt.in_flight; i-- > 0;)
+		  e->out_idle[e->out_idle_n++] = i; // buffer 0 is submitted first
 	  atomic_store(&e->died, false);
 	  atomic_store(&e->running, true);
-	  for (NSMutableData *o in e->out_bufs) {
-		  fill_out(e, o);
-		  if (!submit_out(e, o))
-			  break;
-	  }
+	  submit_idle_out(e, out_target(e));
 	  for (NSMutableData *n in e->in_bufs)
 		  if (!submit_in(e, n))
 			  break;
@@ -311,6 +342,9 @@ void l8_engine_stop(l8_engine *e) {
 	  NSError *err = nil;
 	  [e->out_intf selectAlternateSetting:0 error:&err];
 	  [e->in_intf selectAlternateSetting:0 error:&err];
+	  free(e->out_idle); // completions still in flight no longer touch it (not running)
+	  e->out_idle = NULL;
+	  e->out_idle_n = 0;
 	});
 }
 
@@ -330,6 +364,7 @@ void l8_engine_close(l8_engine *e) {
 	e->in_intf = e->out_intf = e->ctl = nil;
 	e->queue = nil;
 	e->drained = nil;
+	free(e->out_idle);
 	free(e);
 }
 

@@ -1,7 +1,8 @@
 // L-8 device manager: owns the USB connection for the lifetime of the driver.
 //
 // - Claims the L-8 streaming interfaces whenever the device is present and streams
-//   continuously (capture into the ring, zeros or a diagnostic tone to the USB returns).
+//   continuously (capture into the ring; the playback rings or zeros, and the diagnostic
+//   tone, to the USB returns).
 // - Reclaims within milliseconds after any loss (unplug, re-enumeration by another
 //   driver) and retries every second.
 // - If another driver holds the interfaces and takeover is enabled, re-enumerates the
@@ -13,6 +14,7 @@
 #include <stdint.h>
 
 #include "l8_clock.h"
+#include "l8_playback.h"
 #include "l8_ring.h"
 
 #ifdef __cplusplus
@@ -20,6 +22,9 @@ extern "C" {
 #endif
 
 typedef struct l8_device l8_device;
+
+// Stereo playback outputs: 0 = USB 1-2 (playback slots 0, 1), 1 = USB 3-4 (slots 2, 3).
+#define L8_PLAY_OUTPUTS 2
 
 typedef struct {
 	bool usb_streaming;
@@ -46,6 +51,10 @@ typedef struct {
 	double clock_rate;        // estimated L-8 rate vs host clock
 	double tone_remaining_s;  // diagnostic tone time left (0 = off)
 	double last_change_s;     // host seconds of the last connect/loss
+	uint32_t out_depth;           // OUT transfers the USB stream keeps queued now
+	double out_lead_ms;           // OUT fill position ahead of the timeline (the OUT queue); 0 when not streaming
+	uint64_t out_underrun_frames; // frames sent while an output ran that it had not written yet
+	uint64_t out_resyncs;         // OUT fill position re-established after drifting from the queue
 } l8_device_status;
 
 l8_device *l8_device_create(bool takeover_enabled);
@@ -53,10 +62,16 @@ void l8_device_destroy(l8_device *d);
 
 const l8_clock *l8_device_clock(l8_device *d);
 const l8_ring *l8_device_ring(l8_device *d);
+// Playback ring of an output (L8_PLAY_OUTPUTS); written by that output device's IO.
+l8_play_ring *l8_device_play_ring(l8_device *d, uint32_t output);
+// An output device's IO started or stopped. Stopping silences its ring at once. While any
+// output runs, the USB OUT queue is kept short (playback latency).
+void l8_device_set_playing(l8_device *d, uint32_t output, bool running);
 
 void l8_device_set_takeover(l8_device *d, bool enabled);
 // Diagnostic: 997 Hz on USB return 1 and 1499 Hz on USB return 2 at -20 dBFS for
-// `seconds` (capped at 6 h), then automatically off. 0 turns it off.
+// `seconds` (capped at 6 h), then automatically off. 0 turns it off. While on, it replaces
+// the USB 1-2 output on those returns.
 void l8_device_set_test_tone(l8_device *d, double seconds);
 // Diagnostic: abort the running USB stream as a transfer error would, while the device
 // stays present. Used to test recovery.

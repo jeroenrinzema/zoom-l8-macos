@@ -56,15 +56,21 @@ typedef struct {
 	// Called on the engine queue with `frames` interleaved frames of L8_SLOTS int32
 	// samples each. host_time is mach_absolute_time at completion.
 	void (*capture)(void *ctx, const int32_t *slots, uint32_t frames, uint64_t host_time);
-	// Optional. Fill `frames` frames of L8_SLOTS slots (pre-zeroed) for playback.
-	void (*playback)(void *ctx, int32_t *slots, uint32_t frames);
+	// Optional. Fill `frames` frames of L8_SLOTS slots (pre-zeroed) for playback. `queued`:
+	// frames of the OUT transfers submitted before this one that have not completed yet
+	// (this transfer plays after them).
+	void (*playback)(void *ctx, int32_t *slots, uint32_t frames, uint32_t queued);
+	// Optional. OUT transfers to keep queued (1..in_flight), asked at every OUT completion;
+	// default in_flight. Below the current queue, completed buffers are held back until the
+	// queue has drained to it; above, a few extra buffers are submitted per completion.
+	uint32_t (*out_depth)(void *ctx);
 	void (*event)(void *ctx, l8_event ev, int32_t detail);
 	void *ctx;
 } l8_callbacks;
 
 typedef struct {
 	uint32_t frames_per_xfer; // multiple of 4; default 32
-	uint32_t in_flight;       // outstanding requests per direction; default 16
+	uint32_t in_flight;       // outstanding IN requests and OUT buffers; default 16
 } l8_options;
 
 // Returns NULL and sets *err (IOReturn) on failure.

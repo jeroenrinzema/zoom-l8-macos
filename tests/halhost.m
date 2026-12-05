@@ -6,8 +6,8 @@
 //                          [--other-readers N] [--startstop N] [--losses N] [--seize-attack]
 //                          [--buffer FRAMES]
 //
-// props: every property of every object (plus invalid ones), the device model of both
-// devices (Master and Multitrack), then a concurrent property storm.
+// props: every property of every object (plus invalid ones), the device model of all four
+// devices (Master, Multitrack, USB 1-2, USB 3-4), then a concurrent property storm.
 //
 // record: starts IO, emulates the HAL IO thread (zero-timestamp driven reads of
 // `buffer` frames, honouring the safety offset) and writes what the driver returned.
@@ -36,6 +36,8 @@
 
 #define MASTER_UID "nl.jeroenrinzema.zoom-l8.master"
 #define MULTITRACK_UID "nl.jeroenrinzema.zoom-l8.multitrack"
+#define USB12_UID "nl.jeroenrinzema.zoom-l8.usb12"
+#define USB34_UID "nl.jeroenrinzema.zoom-l8.usb34"
 
 static AudioServerPlugInDriverRef drv;
 #define D (*drv)
@@ -191,14 +193,15 @@ static uint32_t rnd(void) {
 static _Atomic bool stop_all;
 static void *storm_thread(void *arg) {
 	(void)arg;
-	static const AudioObjectID objs[] = {1, 2, 3, 4, 5, 0, 99};
+	static const AudioObjectID objs[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 99};
 	static const AudioObjectPropertyScope scopes[] = {kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
 	                                                  kAudioObjectPropertyScopeOutput};
 	uint64_t local = (uint64_t)pthread_self();
 	while (!atomic_load(&stop_all)) {
 		local ^= local << 13, local ^= local >> 7, local ^= local << 17;
 		size_t ns = sizeof selectors / sizeof *selectors;
-		query(objs[local % 7], selectors[(local >> 8) % ns], scopes[(local >> 16) % 3], (local >> 24) % 4);
+		query(objs[local % (sizeof objs / sizeof *objs)], selectors[(local >> 8) % ns], scopes[(local >> 16) % 3],
+		      (local >> 24) % 4);
 	}
 	return NULL;
 }
@@ -213,17 +216,17 @@ static AudioObjectID uid_to_device(const char *uid_c) {
 	return id;
 }
 
-// A device to read: its input stream and that stream's channel count.
+// A device to drive: its stream in `scope` and that stream's channel count.
 typedef struct {
 	AudioObjectID dev, stream;
 	UInt32 channels;
 } io_target;
 
-static bool resolve_target(const char *uid, io_target *t) {
+static bool resolve_target(const char *uid, AudioObjectPropertyScope scope, io_target *t) {
 	*t = (io_target){uid_to_device(uid), kAudioObjectUnknown, 0};
 	if (t->dev == kAudioObjectUnknown)
 		return false;
-	AudioObjectPropertyAddress sa = {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, 0};
+	AudioObjectPropertyAddress sa = {kAudioDevicePropertyStreams, scope, 0};
 	UInt32 out = 0;
 	if (D->GetPropertyData(drv, t->dev, 0, &sa, 0, NULL, sizeof t->stream, &out, &t->stream) || out != sizeof t->stream)
 		return false;
@@ -244,8 +247,8 @@ static UInt32 get_u32(AudioObjectID o, AudioObjectPropertySelector sel, AudioObj
 }
 
 static int cmd_props(int threads, double seconds) {
-	// exhaustive pass: plug-in, both devices, both streams, invalid objects
-	for (AudioObjectID o = 0; o <= 6; o++)
+	// exhaustive pass: plug-in, all devices, all streams, invalid objects
+	for (AudioObjectID o = 0; o <= 10; o++)
 		for (size_t s = 0; selectors[s]; s++)
 			for (int sc = 0; sc < 3; sc++)
 				for (int el = 0; el < 4; el++)
@@ -264,35 +267,47 @@ static int cmd_props(int threads, double seconds) {
 		}                                                                                                              \
 	} while (0)
 	// UID translation and the device list
-	AudioObjectID mt = uid_to_device(MULTITRACK_UID);
-	EXPECT(master == 2 && mt == 4, "UID translation: master %u, multitrack %u", master, mt);
+	AudioObjectID mt = uid_to_device(MULTITRACK_UID), u12 = uid_to_device(USB12_UID), u34 = uid_to_device(USB34_UID);
+	EXPECT(master == 2 && mt == 4 && u12 == 6 && u34 == 8, "UID translation: master %u, multitrack %u, usb12 %u, usb34 %u",
+	       master, mt, u12, u34);
 	EXPECT(uid_to_device("nope") == kAudioObjectUnknown, "unknown UID translated to a device");
 	AudioObjectPropertyAddress dl = {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0};
-	AudioObjectID devs[4] = {0};
+	AudioObjectID devs[8] = {0};
 	UInt32 out = 0;
 	D->GetPropertyData(drv, kAudioObjectPlugInObject, 0, &dl, 0, NULL, sizeof devs, &out, devs);
-	EXPECT(out == 2 * sizeof(AudioObjectID) && devs[0] == master && devs[1] == mt, "device list: %u bytes, %u %u", out,
-	       devs[0], devs[1]);
+	EXPECT(out == 4 * sizeof(AudioObjectID) && devs[0] == master && devs[1] == mt && devs[2] == u12 && devs[3] == u34,
+	       "device list: %u bytes, %u %u %u %u", out, devs[0], devs[1], devs[2], devs[3]);
 	// OwnedObjects honours the class qualifier: the plug-in owns the devices, each device its
 	// stream and no controls
 	AudioObjectPropertyAddress oo = {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0};
 	AudioClassID qc = kAudioControlClassID, qs = kAudioStreamClassID, qd = kAudioDeviceClassID;
 	UInt32 sz = 99;
 	D->GetPropertyDataSize(drv, kAudioObjectPlugInObject, 0, &oo, sizeof qd, &qd, &sz);
-	EXPECT(sz == 2 * sizeof(AudioObjectID), "plug-in OwnedObjects(devices): %u bytes", sz);
+	EXPECT(sz == 4 * sizeof(AudioObjectID), "plug-in OwnedObjects(devices): %u bytes", sz);
 	D->GetPropertyDataSize(drv, kAudioObjectPlugInObject, 0, &oo, sizeof qs, &qs, &sz);
 	EXPECT(sz == 0, "plug-in OwnedObjects(streams): %u bytes", sz);
-	static const char *names[] = {"Master L", "Master R", "Ch 1",   "Ch 2",   "Ch 3",   "Ch 4",
-	                              "Ch 5",     "Ch 6",     "Ch 7 L", "Ch 7 R", "Ch 8 L", "Ch 8 R"};
-	static const struct {
+	static const char *in_names[] = {"Master L", "Master R", "Ch 1",   "Ch 2",   "Ch 3",   "Ch 4",
+	                                 "Ch 5",     "Ch 6",     "Ch 7 L", "Ch 7 R", "Ch 8 L", "Ch 8 R"};
+	static const char *usb12_names[] = {"USB 1", "USB 2"}, *usb34_names[] = {"USB 3", "USB 4"};
+	const AudioObjectPropertyScope IN = kAudioObjectPropertyScopeInput, OUT = kAudioObjectPropertyScopeOutput;
+	const struct {
 		const char *uid;
-		UInt32 channels, can_default;
+		AudioObjectPropertyScope scope; // the device's direction
+		UInt32 channels, can_default;   // can_default: in the device's own scope
 		bool custom;
-	} want[] = {{MASTER_UID, 2, 1, true}, {MULTITRACK_UID, 12, 0, false}};
-	for (int w = 0; w < 2; w++) {
+		const char **names;
+		UInt32 latency, safety;
+	} want[] = {
+	    {MASTER_UID, IN, 2, 1, true, in_names, 32, 1536},
+	    {MULTITRACK_UID, IN, 12, 0, false, in_names, 32, 1536},
+	    {USB12_UID, OUT, 2, 1, false, usb12_names, 32, 1536},
+	    {USB34_UID, OUT, 2, 1, false, usb34_names, 32, 1536},
+	};
+	for (size_t w = 0; w < sizeof want / sizeof *want; w++) {
 		const char *uid = want[w].uid;
+		AudioObjectPropertyScope scope = want[w].scope, other = scope == IN ? OUT : IN;
 		io_target t;
-		bool ok = resolve_target(uid, &t);
+		bool ok = resolve_target(uid, scope, &t);
 		EXPECT(ok && t.channels == want[w].channels, "%s: device %u stream %u, %u channels", uid, t.dev, t.stream,
 		       t.channels);
 		if (!ok)
@@ -303,27 +318,50 @@ static int cmd_props(int threads, double seconds) {
 		D->GetPropertyDataSize(drv, t.dev, 0, &oo, sizeof qs, &qs, &sz);
 		D->GetPropertyData(drv, t.dev, 0, &oo, sizeof qs, &qs, sizeof owned, &out, &owned);
 		EXPECT(sz == sizeof owned && owned == t.stream, "%s: OwnedObjects(streams) %u bytes, %u", uid, sz, owned);
+		// no stream in the other direction
+		AudioObjectPropertyAddress so = {kAudioDevicePropertyStreams, other, 0};
+		sz = 99;
+		D->GetPropertyDataSize(drv, t.dev, 0, &so, 0, NULL, &sz);
+		EXPECT(sz == 0, "%s: streams in the other direction: %u bytes", uid, sz);
 		EXPECT(get_u32(t.stream, kAudioObjectPropertyOwner, kAudioObjectPropertyScopeGlobal, 0) == t.dev,
 		       "%s: stream owner", uid);
-		EXPECT(get_u32(t.dev, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeInput, 0) ==
-		           want[w].can_default,
-		       "%s: can be default input", uid);
-		EXPECT(get_u32(t.dev, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeInput, 0) == 0,
+		EXPECT(get_u32(t.stream, kAudioStreamPropertyDirection, kAudioObjectPropertyScopeGlobal, 0) == (scope == IN),
+		       "%s: stream direction", uid);
+		EXPECT(get_u32(t.dev, kAudioDevicePropertyDeviceCanBeDefaultDevice, scope, 0) == want[w].can_default &&
+		           get_u32(t.dev, kAudioDevicePropertyDeviceCanBeDefaultDevice, other, 0) == 0,
+		       "%s: can be default device", uid);
+		EXPECT(get_u32(t.dev, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, IN, 0) == 0 &&
+		           get_u32(t.dev, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, OUT, 0) == 0,
 		       "%s: can be default system device", uid);
-		AudioObjectPropertyAddress pa = {kAudioDevicePropertyPreferredChannelsForStereo, kAudioObjectPropertyScopeInput, 0};
+		EXPECT(get_u32(t.dev, kAudioDevicePropertyLatency, scope, 0) == want[w].latency &&
+		           get_u32(t.dev, kAudioDevicePropertySafetyOffset, scope, 0) == want[w].safety &&
+		           get_u32(t.dev, kAudioDevicePropertyLatency, other, 0) == 0 &&
+		           get_u32(t.dev, kAudioDevicePropertySafetyOffset, other, 0) == 0,
+		       "%s: latency %u / safety offset %u", uid, get_u32(t.dev, kAudioDevicePropertyLatency, scope, 0),
+		       get_u32(t.dev, kAudioDevicePropertySafetyOffset, scope, 0));
+		AudioObjectPropertyAddress pa = {kAudioDevicePropertyPreferredChannelsForStereo, scope, 0};
 		UInt32 stereo[2] = {0};
 		D->GetPropertyData(drv, t.dev, 0, &pa, 0, NULL, sizeof stereo, &out, stereo);
 		EXPECT(stereo[0] == 1 && stereo[1] == 2, "%s: stereo pair %u/%u", uid, stereo[0], stereo[1]);
 		for (UInt32 el = 1; el <= t.channels + 1; el++) {
-			AudioObjectPropertyAddress na = {kAudioObjectPropertyElementName, kAudioObjectPropertyScopeInput, el};
+			AudioObjectPropertyAddress na = {kAudioObjectPropertyElementName, scope, el};
 			CFStringRef s = NULL;
 			OSStatus e = D->GetPropertyData(drv, t.dev, 0, &na, 0, NULL, sizeof s, &out, &s);
 			if (el > t.channels)
 				EXPECT(e && !D->HasProperty(drv, t.dev, 0, &na), "%s: element %u has a name", uid, el);
 			else
-				EXPECT(!e && s && [(__bridge NSString *)s isEqualToString:@(names[el - 1])], "%s: element %u is %s", uid,
-				       el, s ? [(__bridge NSString *)s UTF8String] : "(none)");
+				EXPECT(!e && s && [(__bridge NSString *)s isEqualToString:@(want[w].names[el - 1])],
+				       "%s: element %u is %s", uid, el, s ? [(__bridge NSString *)s UTF8String] : "(none)");
+			na.mScope = other;
+			EXPECT(!D->HasProperty(drv, t.dev, 0, &na), "%s: element %u named in the other direction", uid, el);
 		}
+		// IO operations: inputs read, outputs take the mix
+		Boolean will = false, in_place = false;
+		D->WillDoIOOperation(drv, t.dev, 0, kAudioServerPlugInIOOperationReadInput, &will, &in_place);
+		Boolean will_read = will;
+		D->WillDoIOOperation(drv, t.dev, 0, kAudioServerPlugInIOOperationWriteMix, &will, &in_place);
+		EXPECT(will_read == (scope == IN) && will == (scope == OUT) && in_place, "%s: IO operations read %d write %d",
+		       uid, will_read, will);
 		AudioObjectPropertyAddress ca = {'l8st', kAudioObjectPropertyScopeGlobal, 0};
 		EXPECT(D->HasProperty(drv, t.dev, 0, &ca) == want[w].custom, "%s: custom properties", uid);
 	}
@@ -609,7 +647,8 @@ int main(int argc, char **argv) {
 		}
 		io_target t, other;
 		const char *other_uid = strcmp(uid, MASTER_UID) ? MASTER_UID : MULTITRACK_UID;
-		if (!resolve_target(uid, &t) || !resolve_target(other_uid, &other)) {
+		if (!resolve_target(uid, kAudioObjectPropertyScopeInput, &t) ||
+		    !resolve_target(other_uid, kAudioObjectPropertyScopeInput, &other)) {
 			fprintf(stderr, "driver publishes no input device with UID %s\n", uid);
 			return 2;
 		}

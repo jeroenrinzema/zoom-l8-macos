@@ -76,6 +76,14 @@ struct l8_device {
 	l8_clock clock;
 	l8_ring ring;
 
+	// playback: rings written by the Core Audio output devices, read on the engine queue
+	l8_play_ring play[L8_PLAY_OUTPUTS];
+	_Atomic uint32_t play_running; // bit per output whose IO runs
+	bool out_first;                // engine queue: the next OUT fill begins a new stream
+	l8_out_pos out_pos;            // engine queue
+	_Atomic int64_t out_fill_tl;   // out_pos.fill_tl, for status
+	_Atomic uint64_t out_underrun_frames, out_resyncs;
+
 	// playback tone: engine queue
 	_Atomic int64_t tone_frames_left;
 	uint64_t tone_pos;
@@ -87,7 +95,11 @@ struct l8_device {
 
 const l8_clock *l8_device_clock(l8_device *d) { return &d->clock; }
 const l8_ring *l8_device_ring(l8_device *d) { return &d->ring; }
+l8_play_ring *l8_device_play_ring(l8_device *d, uint32_t output) {
+	return output < L8_PLAY_OUTPUTS ? &d->play[output] : NULL;
+}
 _Static_assert(L8_SLOTS >= L8_RING_CHANNELS, "the ring stores capture slots 0..L8_RING_CHANNELS-1");
+_Static_assert(L8_PLAY_OUTPUTS * L8_PLAY_CHANNELS == L8_PLAYBACK_CHANNELS, "outputs cover playback slots 0..3");
 
 static void set_status(l8_device *d, void (^fn)(l8_device_status *));
 
@@ -125,8 +137,33 @@ static void on_capture(void *ctx, const int32_t *slots, uint32_t frames, uint64_
 	l8_clock_update(&d->clock, l8_ring_write_end(&d->ring), t);
 }
 
-static void on_playback(void *ctx, int32_t *slots, uint32_t frames) {
+// Fills one OUT transfer: each output's frames at the transfer's timeline position, then the
+// diagnostic tone over USB 1/2.
+static void on_playback(void *ctx, int32_t *slots, uint32_t frames, uint32_t queued) {
 	l8_device *d = ((l8_session *)ctx)->d;
+	if (d->out_first) {
+		d->out_first = false;
+		l8_out_pos_reset(&d->out_pos);
+	}
+	double now = l8_host_seconds();
+	uint64_t resyncs = d->out_pos.resyncs;
+	uint32_t silent = 0;
+	int64_t tl = l8_out_pos_next(&d->out_pos, l8_clock_tl_at(&d->clock, now), now, queued, frames, &silent);
+	atomic_store_explicit(&d->out_fill_tl, d->out_pos.fill_tl, memory_order_relaxed);
+	if (d->out_pos.resyncs != resyncs) {
+		atomic_fetch_add_explicit(&d->out_resyncs, 1, memory_order_relaxed);
+		os_log(dlog(), "OUT fill position re-established (%+.0f frames off the queue)", d->out_pos.last_offset);
+	}
+	if (silent < frames) {
+		uint32_t running = atomic_load_explicit(&d->play_running, memory_order_relaxed);
+		for (uint32_t o = 0; o < L8_PLAY_OUTPUTS; o++) {
+			l8_play_read_stats st = {0};
+			l8_play_ring_read_slots(&d->play[o], tl + silent, frames - silent,
+			                        slots + (size_t)silent * L8_SLOTS + o * L8_PLAY_CHANNELS, L8_SLOTS, &st);
+			if (st.frames_underrun && (running & (1u << o)))
+				atomic_fetch_add_explicit(&d->out_underrun_frames, st.frames_underrun, memory_order_relaxed);
+		}
+	}
 	int64_t left = atomic_load_explicit(&d->tone_frames_left, memory_order_relaxed);
 	if (left <= 0)
 		return;
@@ -137,6 +174,11 @@ static void on_playback(void *ctx, int32_t *slots, uint32_t frames) {
 		slots[(size_t)f * L8_SLOTS + 1] = (int32_t)(0.1 * 2147483647.0 * sin(2 * M_PI * 1499.0 * ph));
 	}
 	atomic_fetch_sub_explicit(&d->tone_frames_left, n, memory_order_relaxed);
+}
+
+static uint32_t on_out_depth(void *ctx) {
+	l8_device *d = ((l8_session *)ctx)->d;
+	return l8_out_depth(atomic_load_explicit(&d->play_running, memory_order_relaxed) != 0);
 }
 
 static void handle_loss(l8_device *d, uint64_t gen, int32_t why);
@@ -290,14 +332,20 @@ static bool try_start(l8_device *d, int32_t *err_out) {
 		return true;
 	// 512 x 64 frames = 683 ms queued per direction. The host controller keeps filling (and
 	// draining) queued transfers by DMA even while this process is not scheduled, so a
-	// stall of the Core Audio driver helper shorter than that loses no L-8 audio.
+	// stall of the Core Audio driver helper shorter than that loses no L-8 audio. While an
+	// output device runs, the OUT queue is kept at L8_OUT_ACTIVE_DEPTH (see on_out_depth).
 	l8_options opt = {.frames_per_xfer = 64, .in_flight = 512};
+	_Static_assert(L8_OUT_XFER_FRAMES == 64 && L8_OUT_IDLE_DEPTH <= 512, "OUT depths fit the engine's buffers");
 	l8_session *sess = calloc(1, sizeof *sess);
 	sess->d = d;
 	sess->gen = d->gen + 1;
 	sess->next = d->sessions;
 	d->sessions = sess;
-	l8_callbacks cb = {.capture = on_capture, .playback = on_playback, .event = on_event, .ctx = sess};
+	l8_callbacks cb = {.capture = on_capture,
+	                   .playback = on_playback,
+	                   .out_depth = on_out_depth,
+	                   .event = on_event,
+	                   .ctx = sess};
 	int32_t err = 0;
 	uint64_t dev_id = current_device_id();
 	l8_engine *e = l8_engine_open(&opt, &cb, &err);
@@ -317,6 +365,7 @@ static bool try_start(l8_device *d, int32_t *err_out) {
 		return false;
 	}
 	d->first_chunk = true; // published to the engine queue by dispatch_sync in start
+	d->out_first = true;
 	err = l8_engine_start(e);
 	if (err) {
 		l8_engine_close(e);
@@ -428,6 +477,8 @@ l8_device *l8_device_create(bool takeover_enabled) {
 	d->last_takeover_s = -1e9;
 	l8_clock_init(&d->clock, L8_SAMPLE_RATE, l8_host_seconds());
 	l8_ring_init(&d->ring);
+	for (uint32_t o = 0; o < L8_PLAY_OUTPUTS; o++)
+		l8_play_ring_init(&d->play[o]);
 	dispatch_queue_attr_t attr =
 	    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
 	d->ctl = dispatch_queue_create("nl.jeroenrinzema.zoom-l8.device", attr);
@@ -503,6 +554,17 @@ void l8_device_set_takeover(l8_device *d, bool enabled) {
 	});
 }
 
+void l8_device_set_playing(l8_device *d, uint32_t output, bool running) {
+	if (output >= L8_PLAY_OUTPUTS)
+		return;
+	if (running) {
+		atomic_fetch_or(&d->play_running, 1u << output);
+	} else {
+		atomic_fetch_and(&d->play_running, ~(1u << output));
+		l8_play_ring_stop(&d->play[output]);
+	}
+}
+
 void l8_device_set_test_tone(l8_device *d, double seconds) {
 	if (!(seconds > 0))
 		seconds = 0;
@@ -544,4 +606,11 @@ void l8_device_get_status(l8_device *d, l8_device_status *out) {
 	out->tone_remaining_s = (double)atomic_load(&d->tone_frames_left) / L8_SAMPLE_RATE;
 	if (out->tone_remaining_s < 0)
 		out->tone_remaining_s = 0;
+	out->out_depth = l8_out_depth(atomic_load(&d->play_running) != 0);
+	out->out_lead_ms = out->usb_streaming ? ((double)atomic_load_explicit(&d->out_fill_tl, memory_order_relaxed) -
+	                                         l8_clock_tl_at(&d->clock, l8_host_seconds())) *
+	                                            1000.0 / L8_SAMPLE_RATE
+	                                      : 0;
+	out->out_underrun_frames = atomic_load_explicit(&d->out_underrun_frames, memory_order_relaxed);
+	out->out_resyncs = atomic_load_explicit(&d->out_resyncs, memory_order_relaxed);
 }

@@ -1,18 +1,19 @@
 # Build, install, uninstall, rollback
 
 The driver is an AudioServerPlugIn: a bundle in `/Library/Audio/Plug-Ins/HAL` that Core Audio loads
-into its sandboxed driver host. It publishes two inputs:
+into its sandboxed driver host. It publishes two inputs and two outputs:
 
-| | Master | Multitrack |
-|---|---|---|
-| Name | `Zoom L-8 Master (zoom-l8-macos)` | `Zoom L-8 Multitrack (zoom-l8-macos)` |
-| UID (what OBS saves) | `nl.jeroenrinzema.zoom-l8.master` | `nl.jeroenrinzema.zoom-l8.multitrack` |
-| Channels | 1 = Master L, 2 = Master R | 1–2 Master L/R, 3–8 Ch 1–6, 9–10 Ch 7 L/R, 11–12 Ch 8 L/R |
-| Can be the default input | yes | no |
-| Format | 48 kHz, Float32 | 48 kHz, Float32 |
+| | Master | Multitrack | USB 1-2 | USB 3-4 |
+|---|---|---|---|---|
+| Name | `Zoom L-8 Master (zoom-l8-macos)` | `Zoom L-8 Multitrack (zoom-l8-macos)` | `Zoom L-8 USB 1-2 (Ch 7)` | `Zoom L-8 USB 3-4 (Ch 8)` |
+| UID (what apps save) | `nl.jeroenrinzema.zoom-l8.master` | `nl.jeroenrinzema.zoom-l8.multitrack` | `nl.jeroenrinzema.zoom-l8.usb12` | `nl.jeroenrinzema.zoom-l8.usb34` |
+| Direction | input | input | output | output |
+| Channels | 1 = Master L, 2 = Master R | 1–2 Master L/R, 3–8 Ch 1–6, 9–10 Ch 7 L/R, 11–12 Ch 8 L/R | 1 = USB 1, 2 = USB 2 (mixer Ch 7) | 1 = USB 3, 2 = USB 4 (mixer Ch 8) |
+| Can be the default device | yes (input) | no | yes (output, never for alert sounds) | yes (output, never for alert sounds) |
+| Format | 48 kHz, Float32 | 48 kHz, Float32 | 48 kHz, Float32 | 48 kHz, Float32 |
 
 The devices exist for as long as the driver is loaded, whether or not the L-8 is connected.
-Without the L-8 they deliver silence, so a saved OBS source never loses its device.
+Without the L-8 the inputs deliver silence, so a saved OBS source never loses its device.
 
 ## Requirements
 
@@ -89,11 +90,12 @@ L-8 at a time.
 ```sh
 build/l8ctl status            # USB state, sessions/losses/takeovers, clock, IO counters
 build/l8ctl tone 60           # 997 Hz on USB return 1 and 1499 Hz on USB return 2 for 60 s (max 6 h, 0 = off)
+build/l8loop -d 10            # plays tones into both outputs and records them back (level, continuity, latency)
 log stream --predicate 'subsystem == "nl.jeroenrinzema.zoom-l8"'
 ```
 
-The tone is a diagnostic. It is audible on the L-8 Master whenever the USB channel is up, and it
-switches itself off after the requested time.
+The tone is a diagnostic. It is audible on the L-8 Master whenever the USB channel is up, it replaces
+whatever plays on the USB 1-2 output, and it switches itself off after the requested time.
 
 ## Signing and entitlements
 

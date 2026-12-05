@@ -22,13 +22,15 @@ driver can stay installed. Full evidence: [docs/investigation.md](docs/investiga
 
 ## Devices
 
-The driver publishes two inputs, both 48 kHz. They exist whenever the driver is loaded, run on the
-same clock, and deliver silence while the L-8 is disconnected.
+The driver publishes two inputs and two outputs, all 48 kHz. They exist whenever the driver is loaded and
+run on the same clock. While the L-8 is disconnected the inputs deliver silence.
 
 | Device | UID | Channels |
 |---|---|---|
-| Zoom L-8 Master (zoom-l8-macos) | `nl.jeroenrinzema.zoom-l8.master` | 2: Master L/R |
-| Zoom L-8 Multitrack (zoom-l8-macos) | `nl.jeroenrinzema.zoom-l8.multitrack` | 12: Master L/R and each mixer channel |
+| Zoom L-8 Master (zoom-l8-macos) | `nl.jeroenrinzema.zoom-l8.master` | 2 in: Master L/R |
+| Zoom L-8 Multitrack (zoom-l8-macos) | `nl.jeroenrinzema.zoom-l8.multitrack` | 12 in: Master L/R and each mixer channel |
+| Zoom L-8 USB 1-2 (Ch 7) | `nl.jeroenrinzema.zoom-l8.usb12` | 2 out: USB 1/2, mixer channel 7 |
+| Zoom L-8 USB 3-4 (Ch 8) | `nl.jeroenrinzema.zoom-l8.usb34` | 2 out: USB 3/4, mixer channel 8 |
 
 Multitrack channels:
 
@@ -46,6 +48,22 @@ its own channel).
 Master is the stereo device and the only one that can become the system's default input. In OBS, use
 Master: OBS mixes all channels of a multichannel input down to stereo, so a Multitrack source would sum
 every channel. Multitrack is meant for apps that record channels individually, such as a DAW.
+
+## Playback
+
+To play an app into the mixer, choose "Zoom L-8 USB 1-2 (Ch 7)" or "Zoom L-8 USB 3-4 (Ch 8)" as its output:
+in Splitwave's router for Spotify, or as the speaker of a video-call app. Channel 7 plays USB 1-2 and
+channel 8 USB 3-4 when the L-8 has USB set as their source. Both outputs can play at once.
+
+- Alert sounds never go to the mixer: macOS can't pick these outputs for sound effects.
+- There is no volume control on the Mac; use the channel's fader.
+- Designed latency from an app to the mixer: 43 ms (a 32 ms safety offset, Core Audio's default
+  512-frame buffer and 0.7 ms device latency), plus whatever the app buffers itself. `build/l8loop`
+  measures it on the hardware, together with each output's level and continuity.
+- The first ~0.7 s after an output starts is not heard. While nothing plays, the driver keeps 0.7 s of
+  silence queued at the USB controller to ride out stalls of macOS's audio driver helper; that queue
+  drains when an app starts playing.
+- The diagnostic tone (`l8ctl tone`) replaces USB 1-2 while it is on.
 
 ## Working with AI coding agents
 
@@ -74,6 +92,7 @@ build/l8probe [--try-open]     # descriptors and interface ownership (does not o
 build/l8rec -o out.wav -d 10 [--takeover] [--tone] [--all all12.wav]
 build/l8verify file.wav --tone 0:997 --tone 1:1499   # continuity, dropout, drift and channel-order check
 build/l8ctl status                                   # installed driver status / diagnostics
+build/l8loop -d 10 [--out usb12|usb34|both]          # outputs: loopback level, continuity and latency
 make test                                            # unit tests + verifier self-test
 ```
 

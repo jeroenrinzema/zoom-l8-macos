@@ -150,7 +150,8 @@ static void on_capture(void *ctx, const int32_t *slots, uint32_t frames, uint64_
 		atomic_store(&r->done, true);
 }
 
-static void on_playback(void *ctx, int32_t *slots, uint32_t frames) {
+static void on_playback(void *ctx, int32_t *slots, uint32_t frames, uint32_t queued) {
+	(void)queued;
 	recorder *r = ctx;
 	if (!r->tone)
 		return;

@@ -25,9 +25,11 @@ Clock source 0x28 is an internal programmable clock (`bmAttributes` 0x03); frequ
   - Verified through the driver's Multitrack device: a signal on mixer input *n* (1..6) appears only on slot *n*+1 (Multitrack channel *n*+2); the other channel slots stay at their noise floor (about −90 dBFS).
   - Verified: slots 8, 9, 10, 11 carry USB returns 1, 2, 3, 4 bit-exactly (−20.00 dBFS in, −20.00 dBFS out, crosstalk below −200 dB) in this unit's current mixer configuration.
   - Verified with all faders at 0 dB: a 997 Hz tone on USB 1 arrives on slot 0 (Master L) and a 1499 Hz tone on USB 2 on slot 1 (Master R), each at −20.25 dBFS (sent at −20.00), with no detectable leakage into the other side (below the verifier's −47 dB floor). The mixer meters showed the tones too (confirmed by the user).
-- Playback slots: 0..3 = USB 1..4.
+- Playback slots: 0..3 = USB 1..4. The driver's output "USB 1-2 (Ch 7)" fills slots 0/1 and "USB 3-4 (Ch 8)" slots 2/3; slots 4..31 stay zero.
+- Loopback: capture slots 8..11 carry USB returns 1..4 bit-exactly (above), so the Multitrack device's channels 9..12 are a digital loopback of the two outputs. `tools/l8loop.m` uses that to test the outputs.
 - Samples use all 32 bits (low bytes are non-zero), not 24-bit-in-32.
-- The engine keeps an OUT stream running while capturing (zeros when there is nothing to play), as the upstream driver does. Whether IN streams without OUT has not been tested.
+- The engine keeps an OUT stream running while capturing (zeros when there is nothing to play), as the upstream driver does. Whether IN streams without OUT, or keeps streaming when OUT runs dry, has not been tested.
+- OUT queue depth: 512 transfers of 64 frames (683 ms) while no output device plays, 16 (21 ms) while one does. The L-8 consumes OUT data at its own clock, the same clock as IN.
 
 ## Sample rate
 
