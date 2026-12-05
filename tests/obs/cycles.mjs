@@ -303,6 +303,9 @@ async function cycle(n) {
     if (r.verify.pass) fs.unlinkSync(wav);
     else fs.writeFileSync(wav.replace(/\.wav$/, ".verify.txt"), out);
   }
+  r.streams = streamDurations(r.recording);
+  if (r.streams.audio_s && r.streams.video_s) r.streams.audio_minus_video_ms = Math.round((r.streams.audio_s - r.streams.video_s) * 1e6) / 1e3;
+  if (r.streams.audio_s && r.record_wall_s) r.streams.audio_minus_wall_ms = Math.round((r.streams.audio_s - r.record_wall_s) * 1e6) / 1e3;
 
   // pass criteria
   const problems = [];
@@ -337,6 +340,26 @@ export function installedBuild() {
   } catch {
     return "not installed";
   }
+}
+
+// Duration of the first audio and video stream of a recording (Matroska keeps these as
+// per-stream DURATION tags), for audio/video drift checks.
+export function streamDurations(file) {
+  const p = sh("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,duration:stream_tags=DURATION", "-of", "json", file]);
+  const out = {};
+  if (p.status !== 0) return { error: p.stderr.trim() };
+  for (const s of JSON.parse(p.stdout).streams ?? []) {
+    const key = `${s.codec_type}_s`;
+    if (out[key] !== undefined) continue;
+    let d = Number(s.duration);
+    const tag = s.tags?.DURATION;
+    if (!Number.isFinite(d) && tag) {
+      const [h, m, sec] = tag.split(":");
+      d = Number(h) * 3600 + Number(m) * 60 + Number(sec);
+    }
+    if (Number.isFinite(d)) out[key] = d;
+  }
+  return out;
 }
 
 // Extract the first audio track of an OBS/QuickTime recording and verify the test tones.
