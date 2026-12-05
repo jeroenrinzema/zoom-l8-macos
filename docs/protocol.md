@@ -22,7 +22,7 @@ Clock source 0x28 is an internal programmable clock (`bmAttributes` 0x03); frequ
 
 - Select alt 3 (32-bit) on interfaces 1 and 2. Bulk transfers carry frames of **32 slots × 4 bytes, S32LE** (128 bytes); a 512-byte packet holds 4 frames.
 - Capture slots: 0 Master L, 1 Master R, 2..11 the per-channel recording signals, 12..31 unused. The driver's Multitrack device exposes slots 0..11 in this order as channels 1..12: slots 2..7 = Ch 1..Ch 6 (mono), 8/9 = Ch 7 L/R, 10/11 = Ch 8 L/R (stereo channels).
-  - Pending: the order of slots 2..7 (Ch 1..Ch 6) is inferred from the L-8's layout and not yet verified on hardware.
+  - Verified through the driver's Multitrack device: a signal on mixer input *n* (1..6) appears only on slot *n*+1 (Multitrack channel *n*+2); the other channel slots stay at their noise floor (about −90 dBFS).
   - Verified: slots 8, 9, 10, 11 carry USB returns 1, 2, 3, 4 bit-exactly (−20.00 dBFS in, −20.00 dBFS out, crosstalk below −200 dB) in this unit's current mixer configuration.
   - Verified with all faders at 0 dB: a 997 Hz tone on USB 1 arrives on slot 0 (Master L) and a 1499 Hz tone on USB 2 on slot 1 (Master R), each at −20.25 dBFS (sent at −20.00), with no detectable leakage into the other side (below the verifier's −47 dB floor). The mixer meters showed the tones too (confirmed by the user).
 - Playback slots: 0..3 = USB 1..4.
