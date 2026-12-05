@@ -19,14 +19,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
-const OBS_DIR = path.join(os.homedir(), "Library/Application Support/obs-studio");
-const OBS_APP = "/Applications/OBS.app";
-const UID = "nl.jeroenrinzema.zoom-l8.master";
-const DEVICE_NAME = "Zoom L-8 Master (zoom-l8-macos)";
-const SOURCE = "L-8 Master";
-const L8CTL = path.join(REPO, "build/l8ctl");
-const VERIFY = path.join(REPO, "build/l8verify");
+export const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+export const OBS_DIR = path.join(os.homedir(), "Library/Application Support/obs-studio");
+export const OBS_APP = "/Applications/OBS.app";
+export const UID = "nl.jeroenrinzema.zoom-l8.master";
+export const DEVICE_NAME = "Zoom L-8 Master (zoom-l8-macos)";
+export const SOURCE = "L-8 Master";
+export const L8CTL = path.join(REPO, "build/l8ctl");
+export const VERIFY = path.join(REPO, "build/l8verify");
 
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
@@ -36,21 +36,21 @@ const RECORD_S = Number(args.record ?? 30);
 const LABEL = args.label ?? `run-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 const WITH_APPS = (args["with-apps"] ?? "").split(",").filter(Boolean);
 const CHECK_APPS = ["QuickTime Player", "Spotify", "Splitwave"];
-const OUT_DIR = path.join(REPO, "recordings/obs-results");
+export const OUT_DIR = path.join(REPO, "recordings/obs-results");
 fs.mkdirSync(OUT_DIR, { recursive: true });
 const RESULTS = path.join(OUT_DIR, `${LABEL}.jsonl`);
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const now = () => Number(process.hrtime.bigint() / 1000000n);
-const log = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const now = () => Number(process.hrtime.bigint() / 1000000n);
+export const log = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
 const step = (n, what) => args.verbose !== undefined && log(`  cycle ${n}: ${what}`);
-const sh = (cmd, a = []) => spawnSync(cmd, a, { encoding: "utf8" });
+export const sh = (cmd, a = []) => spawnSync(cmd, a, { encoding: "utf8" });
 
-function running(name) {
+export function running(name) {
   return sh("pgrep", ["-ix", name]).status === 0; // case-insensitive: Splitwave runs as "splitwave"
 }
 
-function driverStatus() {
+export function driverStatus() {
   const r = sh(L8CTL, ["status"]);
   if (r.status !== 0) return { error: (r.stderr || r.stdout).trim() };
   return Object.fromEntries(r.stdout.trim().split("\n").map((l) => l.split("=")));
@@ -61,7 +61,7 @@ function wsConfig() {
   return JSON.parse(fs.readFileSync(path.join(OBS_DIR, "plugin_config/obs-websocket/config.json"), "utf8"));
 }
 
-class Obs {
+export class Obs {
   constructor(ws) {
     this.ws = ws;
     this.pending = new Map();
@@ -126,7 +126,7 @@ class Obs {
 }
 
 // ---------------------------------------------------------------- OBS process control
-async function ensureObsClosedIdle() {
+export async function ensureObsClosedIdle() {
   if (!running("OBS")) return;
   // Only take over an idle OBS: no recording, stream, virtual cam or other active output.
   const obs = await Obs.connect(5000);
@@ -137,13 +137,13 @@ async function ensureObsClosedIdle() {
   await quitObs();
 }
 
-function screenshot(name) {
+export function screenshot(name) {
   const file = path.join(OUT_DIR, `${LABEL}-${name}.png`);
   sh("screencapture", ["-x", file]);
   return file;
 }
 
-async function quitObs() {
+export async function quitObs() {
   // A modal dialog (e.g. a privacy prompt) would block AppleScript; never wait on it.
   spawnSync("osascript", ["-e", 'tell application "OBS" to quit'], { timeout: 10000 });
   const t0 = now();
@@ -165,14 +165,14 @@ function closeInterferingApps() {
   return closed;
 }
 
-function newestLog(after) {
+export function newestLog(after) {
   const dir = path.join(OBS_DIR, "logs");
   const files = fs.readdirSync(dir).map((f) => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs })).filter((x) => x.t >= after - 2000);
   files.sort((a, b) => b.t - a.t);
   return files[0] ? path.join(dir, files[0].f) : null;
 }
 
-function analyseLog(file) {
+export function analyseLog(file) {
   if (!file) return { log: null };
   const text = fs.readFileSync(file, "utf8");
   const lines = text.split("\n");
@@ -303,6 +303,39 @@ async function cycle(n) {
 }
 
 // ---------------------------------------------------------------- main
+export function installedBuild() {
+  try {
+    return execFileSync("defaults", ["read", "/Library/Audio/Plug-Ins/HAL/ZoomL8.driver/Contents/Info", "CFBundleShortVersionString"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return "not installed";
+  }
+}
+
+// Extract the first audio track of an OBS/QuickTime recording and verify the test tones.
+export function verifyRecording(file, extra = []) {
+  const wav = file.replace(/\.\w+$/, ".verify.wav");
+  const ff = sh("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", file, "-map", "0:a:0", "-c:a", "pcm_s32le", wav]);
+  if (ff.status !== 0) return { pass: false, error: ff.stderr.trim() };
+  const v = sh(VERIFY, [wav, "--tone", "0:997", "--tone", "1:1499", "--min-dbfs", "-60", ...extra]);
+  const out = v.stdout;
+  const num = (re) => (out.match(re) || [])[1];
+  const r = {
+    pass: v.status === 0,
+    duration_s: Number(num(/duration_s=([\d.]+)/)),
+    first_tone_s: Number(num(/first_tone_s=([\d.]+)/)),
+    gaps: (out.match(/gaps=(\d+)/g) || []).map((x) => Number(x.split("=")[1])),
+    discontinuities: (out.match(/discontinuities=(\d+)/g) || []).map((x) => Number(x.split("=")[1])),
+    failures: out.split("\n").filter((l) => l.startsWith("FAIL")),
+  };
+  if (r.pass) fs.unlinkSync(wav);
+  else fs.writeFileSync(wav.replace(/\.wav$/, ".txt"), out);
+  return r;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === new URL(import.meta.url).pathname;
+if (isMain) await main();
+
+async function main() {
 const build = (() => {
   try {
     return execFileSync("defaults", ["read", "/Library/Audio/Plug-Ins/HAL/ZoomL8.driver/Contents/Info", "CFBundleShortVersionString"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -340,3 +373,4 @@ for (let n = 1; n <= CYCLES; n++) {
 }
 log(`${passed}/${CYCLES} cycles passed (build ${build})`);
 process.exit(passed === CYCLES ? 0 : 1);
+}

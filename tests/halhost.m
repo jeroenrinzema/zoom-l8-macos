@@ -211,6 +211,18 @@ static int cmd_props(int threads, double seconds) {
 	int fail = id != DEV;
 	D->GetPropertyData(drv, 1, 0, &a, sizeof bad, &bad, sizeof id, &out, &id);
 	fail |= id != kAudioObjectUnknown;
+	// OwnedObjects honours the class qualifier: controls -> none, streams -> the stream
+	AudioObjectPropertyAddress oo = {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0};
+	AudioClassID qc = kAudioControlClassID, qs = kAudioStreamClassID;
+	UInt32 sz = 99;
+	D->GetPropertyDataSize(drv, DEV, 0, &oo, sizeof qc, &qc, &sz);
+	fail |= sz != 0;
+	D->GetPropertyDataSize(drv, DEV, 0, &oo, sizeof qs, &qs, &sz);
+	AudioObjectID owned = 0;
+	D->GetPropertyData(drv, DEV, 0, &oo, sizeof qs, &qs, sizeof owned, &out, &owned);
+	fail |= sz != sizeof(AudioObjectID) || owned != STREAM;
+	if (fail)
+		printf("props: UID translation or OwnedObjects qualifier handling wrong\n");
 	// concurrent storm
 	pthread_t th[64];
 	for (int i = 0; i < threads && i < 64; i++)

@@ -350,10 +350,29 @@ static OSStatus L8_IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectI
 	return 0;
 }
 
+// Number of objects `obj` owns that match the scope and the optional class-ID qualifier
+// of a kAudioObjectPropertyOwnedObjects query (HAL filters e.g. for controls only).
+static UInt32 owned_count(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, const void *qdata) {
+	AudioClassID child;
+	if (obj == kObjectID_PlugIn)
+		child = kAudioDeviceClassID;
+	else if (obj == kObjectID_Device &&
+	         (a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeInput))
+		child = kAudioStreamClassID;
+	else
+		return 0;
+	if (!qdata || qsize < sizeof(AudioClassID))
+		return 1;
+	const AudioClassID *q = qdata;
+	for (UInt32 i = 0; i < qsize / sizeof(AudioClassID); i++)
+		if (q[i] == child || q[i] == kAudioObjectClassID)
+			return 1;
+	return 0;
+}
+
 // Size of a property's data; 0 with an error for unknown properties.
 static OSStatus property_size(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, const void *qdata,
                               UInt32 *out) {
-	(void)qsize, (void)qdata;
 	switch (a->mSelector) {
 	case kAudioObjectPropertyBaseClass:
 	case kAudioObjectPropertyClass:
@@ -371,14 +390,7 @@ static OSStatus property_size(AudioObjectID obj, const AudioObjectPropertyAddres
 		*out = sizeof(CFStringRef);
 		return 0;
 	case kAudioObjectPropertyOwnedObjects:
-		if (obj == kObjectID_PlugIn)
-			*out = sizeof(AudioObjectID);
-		else if (obj == kObjectID_Device)
-			*out = (a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeInput)
-			           ? sizeof(AudioObjectID)
-			           : 0;
-		else
-			*out = 0;
+		*out = owned_count(obj, a, qsize, qdata) * sizeof(AudioObjectID);
 		return 0;
 	case kAudioPlugInPropertyDeviceList:
 		*out = sizeof(AudioObjectID);
