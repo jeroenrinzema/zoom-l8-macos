@@ -20,72 +20,10 @@ This project replaces it with a small AudioServerPlugIn that publishes one stabl
 the USB clock itself, and keeps the L-8 open while streaming so Zoom's resets fail harmlessly. Zoom's
 driver can stay installed. Full evidence: [docs/investigation.md](docs/investigation.md).
 
-## Instructions for AI agents
+## Working with AI coding agents
 
-Read this before building, installing or testing on the user's Mac. Commands touch real hardware and the
-system audio daemon.
-
-**Context**
-
-- Product: `build/ZoomL8.driver`, an AudioServerPlugIn loaded by `coreaudiod` from
-  `/Library/Audio/Plug-Ins/HAL`. It publishes `Zoom L-8 Master (zoom-l8-macos)`, UID
-  `nl.jeroenrinzema.zoom-l8.master`, 2 channels (Master L/R), 48 kHz Float32.
-- Sources: `src/` (driver and USB engine), `tools/` (CLIs), `tests/` (unit tests, HAL test host, stress
-  and OBS suites), `scripts/` (install/uninstall/rollback). `build/` and `recordings/` are git-ignored.
-- The L-8 must be set to 48 kHz. At any other rate the driver delivers silence by design.
-
-**Build and check** (safe, no hardware or admin needed)
-
-```sh
-make tools driver   # universal binaries, -Werror; ad hoc signed by default
-make test           # unit tests under ASan/UBSan + l8verify self-test
-```
-
-**Verify on hardware without installing**
-
-```sh
-build/l8probe                                     # who owns which interface; never opens the device
-tests/stress.sh quick                             # loads the real driver binary in tests/halhost.m
-build/l8verify file.wav --tone 0:997 --tone 1:1499
-```
-
-`tests/stress.sh` needs the L-8 connected at 48 kHz with the USB 1/2 channel and Master faders up,
-and must not run while the installed driver or another `halhost` owns the L-8.
-
-**Install / uninstall** (administrator; ask the user first)
-
-```sh
-sudo scripts/install.sh && build/l8ctl wait-streaming
-sudo scripts/uninstall.sh && build/l8ctl handback
-sudo scripts/rollback.sh
-```
-
-- Installing restarts `coreaudiod`: all audio on the Mac stops for about a second. Never do this while
-  the user is streaming, recording or in a call.
-- Run the scripts from outside `~/Documents`, `~/Desktop` and `~/Downloads` (copy `build/ZoomL8.driver`
-  and `scripts/` to `/Users/Shared/…`): macOS privacy protection blocks admin shells from those folders.
-- The scripts restart `coreaudiod` with `killall`; `launchctl kickstart` is refused under SIP.
-
-**Diagnose the installed driver**
-
-```sh
-build/l8ctl status        # USB state, sessions/losses/takeovers, clock, IO counters
-build/l8ctl tone 60       # 997 Hz on USB return 1, 1499 Hz on USB return 2, for 60 s
-build/l8ctl takeover on|off
-log stream --predicate 'subsystem == "nl.jeroenrinzema.zoom-l8"'
-```
-
-The tone is audible on the L-8 Master and in any monitors; tell the user before playing it.
-
-**Rules**
-
-- Never modify, move or delete Zoom's driver files. Coexistence is a design requirement.
-- The driver opens USB interfaces, not the device, except for the device guard while streaming. Do not
-  add device resets or seizing opens; they reproduce the bug this project exists to fix.
-- `l8rec --takeover`, `l8ctl handback` and `l8ctl fault` re-enumerate the L-8 or break its stream and
-  interrupt any audio through it. Ask before running them.
-- Report test results from `l8verify` output (gaps, discontinuities, phase steps, channel order), not
-  from "it played". Record new hardware results in [docs/testing.md](docs/testing.md).
+[AGENTS.md](AGENTS.md) tells coding agents (Codex, Claude Code, Cursor and others) how to build and test
+this project, which commands interrupt audio or reset the L-8, and which design rules to keep.
 
 ## Status
 
