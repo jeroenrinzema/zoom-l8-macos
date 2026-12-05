@@ -60,3 +60,13 @@ $(BUILD)/halhost: tests/halhost.m src/wav_writer.c src/wav_writer.h | $(BUILD)
 
 $(BUILD)/l8ctl: tools/l8ctl.m | $(BUILD)
 	$(CC) $(OBJCFLAGS) -o $@ $< -framework CoreAudio $(FRAMEWORKS)
+
+# Installer package. Unsigned unless PKG_SIGN_ID names a "Developer ID Installer" identity.
+PKG := $(BUILD)/zoom-l8-macos-$(VERSION).pkg
+PKG_SIGN_ID ?=
+.PHONY: pkg
+pkg: driver
+	rm -rf $(BUILD)/pkgroot && mkdir -p "$(BUILD)/pkgroot/Library/Audio/Plug-Ins/HAL"
+	cp -R $(DRIVER) "$(BUILD)/pkgroot/Library/Audio/Plug-Ins/HAL/"
+	pkgbuild --root $(BUILD)/pkgroot --identifier nl.jeroenrinzema.zoom-l8 --version "$(VERSION)" \
+		--scripts pkg/scripts --install-location / $(if $(PKG_SIGN_ID),--sign "$(PKG_SIGN_ID)") $(PKG)

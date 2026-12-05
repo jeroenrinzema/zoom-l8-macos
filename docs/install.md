@@ -27,6 +27,15 @@ make tools driver        # build/ZoomL8.driver plus the CLI tools
 make test                # unit tests (ASan/UBSan) and the verifier self-test
 ```
 
+## Installer package
+
+```sh
+make pkg                                   # build/zoom-l8-macos-<version>.pkg (unsigned)
+make pkg PKG_SIGN_ID="Developer ID Installer: …"   # signed, for distribution (then notarize)
+```
+
+The package installs the driver and restarts coreaudiod. Uninstall stays `scripts/uninstall.sh`.
+
 ## Install / update (administrator)
 
 ```sh
