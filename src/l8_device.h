@@ -33,6 +33,8 @@ typedef struct {
 	uint64_t clock_skipped;   // completions skipped by the clock as stalls
 	uint64_t clock_early;     // completions ahead of the clock (bursts)
 	uint64_t clock_resyncs;   // clock phase re-anchors after a persistent offset
+	bool device_guard;        // the L-8 device is held open (blocks resets by other clients)
+	uint64_t guard_failures;  // attempts to hold the device that failed (retried every second)
 	int32_t last_error;       // IOReturn of the last failure
 	uint32_t device_rate;     // rate reported by the L-8 at the last connect (0 = unknown)
 	double clock_rate;        // estimated L-8 rate vs host clock
@@ -53,6 +55,8 @@ void l8_device_set_test_tone(l8_device *d, double seconds);
 // Diagnostic: abort the running USB stream as a transfer error would, while the device
 // stays present. Used to test recovery.
 void l8_device_inject_fault(l8_device *d);
+// Diagnostic: reset (re-enumerate) the L-8, a real USB disconnect/reconnect.
+void l8_device_force_reenumerate(l8_device *d);
 void l8_device_get_status(l8_device *d, l8_device_status *out);
 
 // Host seconds (mach_absolute_time based) used for all clock math.

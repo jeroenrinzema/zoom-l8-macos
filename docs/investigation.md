@@ -22,6 +22,19 @@ Observations are kept apart from conclusions.
 - `Customize::IsInterleaved` is a `CFStringHasPrefix` test against two strings. The only bundle-ID strings in the binary are `com.obsproject.obs-studio` and `us.zoom.xos`.
 - Conclusion: OBS opening the Zoom device makes the driver reset the L-8. The reset removes the device, which removes OBS as a client and triggers another reset. OBS then reconnects and the cycle repeats. That matches the timing above.
 
+### It also fires when OBS merely starts or quits
+
+During a 1-hour soak of our driver, with OBS's test collection *not* using Zoom's device at all, the
+L-8 was reset twice: when OBS was launched (01:02:31) and when it was terminated (01:06:58). Core Audio
+registers every process that looks at a device as a client of that device, so Zoom's
+`AddDeviceClient`/`RemoveDeviceClient` run for OBS anyway.
+
+`ItfAudioPlugin_USB::ReEnumerate()` is: `USBDeviceOpen` (non-seizing, vtable +0x40); if that fails,
+return; otherwise `USBDeviceReEnumerate(0)` (+0x128) and `USBDeviceClose` (+0x48). Our driver therefore
+keeps the L-8 *device* open while it streams (the "device guard"). Zoom's reset attempts then fail
+harmlessly. Verified by replaying exactly that call sequence 5 times during a recording: all refused,
+0 gaps.
+
 ## Observation 2: Zoom helper crashes
 
 - `com.apple.audio.Core-Audio-Driver-Service.helper` (the process hosting Zoom's plugin): 15 reports on 2026-12-03 and 1 on 2026-12-04 23:38:52.

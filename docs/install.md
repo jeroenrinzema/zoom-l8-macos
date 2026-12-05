@@ -68,9 +68,12 @@ L-8 at a time.
 - **Takeover is on by default:** if Zoom's driver holds the L-8 streaming interfaces when ours
   loads, ours re-enumerates the L-8 once and claims the interfaces as they reappear. That happens
   at most once per 10 s. Zoom's "ZOOM L-8 Driver" device then delivers no audio.
-- **Do not use Zoom's L-8 device in OBS while this driver is installed.** Zoom's driver resets the
-  whole L-8 whenever OBS (or zoom.us) opens its device (see [investigation.md](investigation.md)),
-  and that interrupts our stream too: about 100 ms of silence each time, with automatic recovery.
+- **The device guard:** Zoom's driver resets the whole L-8 whenever OBS (or zoom.us) starts or quits
+  (see [investigation.md](investigation.md)). While our driver streams, it keeps the L-8 device open,
+  which makes those resets fail harmlessly. If a reset does get through (for example in the short
+  moment after the L-8 is plugged in), the driver recovers by itself after about 100 ms of silence.
+- **Still, don't use Zoom's L-8 device in OBS while this driver is installed.** Point sources at
+  "Zoom L-8 Master (zoom-l8-macos)".
 - `build/l8ctl takeover off` disables takeover (persisted by Core Audio). Our driver then only
   streams when the interfaces are free.
 

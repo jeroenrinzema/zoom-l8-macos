@@ -40,12 +40,16 @@ through the mixer hardware. `build/l8verify` fits both tones every 10 ms and fai
 | 60 s, 4 IO clients + 8 property-storm threads (1.30 B calls) + 300 start/stop cycles + 294 whole-device seizes by another process | PASS: 0 gaps, 0 discontinuities, 0 USB errors |
 | 3 forced USB losses (real re-enumerations) in 30 s | PASS with 3 expected gaps of 100–110 ms each; reclaimed 39–47 ms after each loss; no other discontinuity |
 | 3 injected stream faults (device stays present) | PASS with 3 expected gaps of 240–250 ms each |
-| 1-hour soak (2 extra clients, property storm, seize attacks) | running |
+| 1-hour soak (3 IO clients, 98.5 B property calls, 17,691 device seizes) | 0 driver-caused gaps; 337,500 IO cycles with no backwards timestamp; clock stable (12 stalls skipped, 0 resyncs). It recorded 2 gaps of 80–90 ms: Zoom's driver resetting the L-8 when OBS was launched and killed (see investigation.md), each recovered automatically. That led to the device guard |
+| Device guard: 5 replays of Zoom's reset call sequence plus seize attacks, 30 s | PASS: all resets refused, 0 of 147 seizes succeeded, 0 gaps |
+| `tests/stress.sh quick` on the guard build | 8/8 PASS |
 
 ### Bugs found by these tests and fixed
 
 - **Clock-recovery lockout.** Early completions after a stream restart wound the rate estimate up to +694 ppm. With the clock then ahead of the data, every later completion looked like a stall and was skipped, so the loop could never re-lock. Fixed: early errors no longer touch the rate, and a persistent lateness triggers a phase resync. Covered by new unit tests.
 - **Slow recovery after a stream fault without disconnect.** Recovery waited for a new device object, about 3 s. Fixed: the same device is retried after 20 ms.
+- **OBS start/quit reset the L-8 via Zoom's driver** (found by the soak). Fixed: our driver keeps the device open while streaming.
+- **Wrong OwnedObjects answers.** The class-ID qualifier was ignored. Fixed, and covered by the property test.
 - **Stale loss events.** A loss event from an old USB session could tear down a new one. Fixed: each session gets its own generation number.
 
 ### Pending (needs installation into coreaudiod)

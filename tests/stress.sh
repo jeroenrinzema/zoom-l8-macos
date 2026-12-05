@@ -25,7 +25,7 @@ run() { # name, verify-args..., -- , halhost-args...
 	echo "== $name: halhost record $*"
 	build/halhost "$DRV" record -o "$OUT/$name.wav" --tone "$@" >"$OUT/$name.host.txt" 2>&1
 	local hrc=$?
-	build/l8verify "$OUT/$name.wav" "${TONES[@]}" "${vargs[@]}" >"$OUT/$name.verify.txt"
+	build/l8verify "$OUT/$name.wav" "${TONES[@]}" ${vargs[@]+"${vargs[@]}"} >"$OUT/$name.verify.txt"
 	local vrc=$?
 	grep -E '^(io|status|storm|seize)' "$OUT/$name.host.txt" | cut -c1-200
 	grep -E 'gaps=|RESULT' "$OUT/$name.verify.txt"
@@ -50,6 +50,7 @@ run clean -- -d $D
 run concurrency -- -d $D --readers 3 --storm 8 --startstop 300 --seize-attack
 run usb-losses --expect-gaps 3 --max-gap-ms 250 -- -d $D --losses 3
 run stream-faults --expect-gaps 3 --max-gap-ms 400 -- -d $D --faults 3
+run zoom-resets-blocked -- -d $D --zoom-resets 5 --seize-attack
 for buf in 64 4096; do
 	run "buffer-$buf" -- -d 20 --buffer $buf
 done

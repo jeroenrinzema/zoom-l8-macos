@@ -36,6 +36,7 @@ enum { kObjectID_PlugIn = kAudioObjectPlugInObject, kObjectID_Device = 2, kObjec
 #define kL8Prop_TestTone 'l8tn'
 #define kL8Prop_Takeover 'l8tk'
 #define kL8Prop_InjectFault 'l8fi' // diagnostic: set any number to abort the USB stream once
+#define kL8Prop_Reenumerate 'l8re' // diagnostic: set any number to reset (re-enumerate) the L-8
 #define kStorageKey_Takeover CFSTR("takeover")
 
 static os_log_t gLog;
@@ -244,6 +245,8 @@ static const AudioServerPlugInCustomPropertyInfo gCustomProps[] = {
      kAudioServerPlugInCustomPropertyDataTypeNone},
     {kL8Prop_InjectFault, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
      kAudioServerPlugInCustomPropertyDataTypeNone},
+    {kL8Prop_Reenumerate, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,
+     kAudioServerPlugInCustomPropertyDataTypeNone},
 };
 
 static bool device_has(const AudioObjectPropertyAddress *a) {
@@ -278,6 +281,7 @@ static bool device_has(const AudioObjectPropertyAddress *a) {
 	case kL8Prop_TestTone:
 	case kL8Prop_Takeover:
 	case kL8Prop_InjectFault:
+	case kL8Prop_Reenumerate:
 		return true;
 	case kAudioObjectPropertyElementName:
 		return a->mScope == kAudioObjectPropertyScopeInput && a->mElement >= 1 && a->mElement <= kChannels;
@@ -343,7 +347,8 @@ static OSStatus L8_IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectI
 	*out = false;
 	if (obj == kObjectID_Device)
 		*out = a->mSelector == kAudioDevicePropertyNominalSampleRate || a->mSelector == kL8Prop_TestTone ||
-		       a->mSelector == kL8Prop_Takeover || a->mSelector == kL8Prop_InjectFault;
+		       a->mSelector == kL8Prop_Takeover || a->mSelector == kL8Prop_InjectFault ||
+		       a->mSelector == kL8Prop_Reenumerate;
 	else if (obj == kObjectID_Stream)
 		*out = a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
 		       a->mSelector == kAudioStreamPropertyIsActive;
@@ -405,6 +410,7 @@ static OSStatus property_size(AudioObjectID obj, const AudioObjectPropertyAddres
 	case kL8Prop_TestTone:
 	case kL8Prop_Takeover:
 	case kL8Prop_InjectFault:
+	case kL8Prop_Reenumerate:
 		*out = sizeof(CFPropertyListRef);
 		return 0;
 	case kAudioDevicePropertyRelatedDevices:
@@ -472,6 +478,8 @@ static CFDictionaryRef copy_status(void) {
 	PUT_NUM("clock_skipped", kCFNumberSInt64Type, (int64_t)s.clock_skipped);
 	PUT_NUM("clock_early", kCFNumberSInt64Type, (int64_t)s.clock_early);
 	PUT_NUM("clock_resyncs", kCFNumberSInt64Type, (int64_t)s.clock_resyncs);
+	CFDictionarySetValue(dict, CFSTR("device_guard"), s.device_guard ? kCFBooleanTrue : kCFBooleanFalse);
+	PUT_NUM("guard_failures", kCFNumberSInt64Type, (int64_t)s.guard_failures);
 	PUT_NUM("last_error", kCFNumberSInt32Type, s.last_error);
 	PUT_NUM("device_rate", kCFNumberSInt32Type, (int32_t)s.device_rate);
 	PUT_NUM("clock_rate", kCFNumberFloat64Type, s.clock_rate);
@@ -668,7 +676,8 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 			*(CFPropertyListRef *)outData = CFNumberCreate(NULL, kCFNumberFloat64Type, &s.tone_remaining_s);
 			return 0;
 		}
-		case kL8Prop_InjectFault: {
+		case kL8Prop_InjectFault:
+		case kL8Prop_Reenumerate: {
 			REQUIRE_SIZE(sizeof(CFPropertyListRef));
 			int32_t zero = 0;
 			*(CFPropertyListRef *)outData = CFNumberCreate(NULL, kCFNumberSInt32Type, &zero);
@@ -784,6 +793,11 @@ static OSStatus L8_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 		if (inDataSize != sizeof(CFPropertyListRef))
 			return kAudioHardwareBadPropertySizeError;
 		l8_device_inject_fault(gDevice);
+		return 0;
+	case kL8Prop_Reenumerate:
+		if (inDataSize != sizeof(CFPropertyListRef))
+			return kAudioHardwareBadPropertySizeError;
+		l8_device_force_reenumerate(gDevice);
 		return 0;
 	case kL8Prop_Takeover: {
 		if (inDataSize != sizeof(CFPropertyListRef))

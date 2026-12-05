@@ -56,6 +56,9 @@ struct l8_device {
 	dispatch_queue_t ctl; // serialises connection management
 	dispatch_source_t timer;
 	IONotificationPortRef notify_port;
+	// The L-8 device itself, held open while we stream so no other client can reset it.
+	IOUSBHostDevice *guard;
+	uint64_t guard_id;
 	io_iterator_t arrival_iter;
 	l8_engine *engine; // owned by ctl
 	uint64_t gen;      // session generation; stale loss events are ignored
@@ -154,8 +157,75 @@ static uint64_t current_device_id(void) {
 	return id;
 }
 
+static void release_guard(l8_device *d) {
+	if (!d->guard)
+		return;
+	[d->guard destroy];
+	d->guard = nil;
+	d->guard_id = 0;
+	set_status(d, ^(l8_device_status *s) {
+	  s->device_guard = false;
+	});
+}
+
+// Hold the IOUSBHostDevice open while streaming. A device re-enumeration needs the device
+// to be open, so this stops other clients from resetting the L-8 under us: Zoom's driver
+// 1.1.2 re-enumerates it whenever OBS starts or quits (its ReEnumerate() does a non-seizing
+// USBDeviceOpen and gives up when that fails). Chromium's libusb, which opens the device to
+// read descriptors, is refused as well and copes with that.
+static void acquire_guard(l8_device *d) {
+	if (d->destroying)
+		return;
+	uint64_t id = current_device_id();
+	if (d->guard && d->guard_id == id)
+		return;
+	release_guard(d); // held a device object that no longer exists
+	if (!id)
+		return;
+	io_service_t svc = find_device_service();
+	if (!svc)
+		return;
+	NSError *error = nil;
+	uint64_t gid = id;
+	IOUSBHostDevice *g = [[IOUSBHostDevice alloc]
+	    initWithIOService:svc
+	              options:IOUSBHostObjectInitOptionsNone
+	                queue:d->ctl
+	                error:&error
+	      interestHandler:^(IOUSBHostObject *obj, uint32_t type, void *arg) {
+		    (void)obj, (void)arg;
+		    if (type == kIOMessageServiceIsTerminated)
+			    dispatch_async(d->ctl, ^{
+			      if (d->guard_id == gid)
+				      release_guard(d);
+			    });
+		    else if (type == kIOMessageServiceIsRequestingClose || type == kUSBHostMessageDeviceIsRequestingClose)
+			    os_log(dlog(), "another client tried to seize the L-8 device; keeping it");
+	      }];
+	IOObjectRelease(svc);
+	if (!g) {
+		set_status(d, ^(l8_device_status *s) {
+		  s->guard_failures++;
+		});
+		return; // e.g. a Chromium process is reading descriptors; the timer retries
+	}
+	d->guard = g;
+	d->guard_id = id;
+	set_status(d, ^(l8_device_status *s) {
+	  s->device_guard = true;
+	});
+}
+
 // Re-enumerate the L-8 so its interfaces are re-created; whoever opens them first owns them.
-static bool reenumerate_device(void) {
+static bool reenumerate_device(l8_device *d) {
+	if (d->guard) {
+		NSError *error = nil;
+		BOOL ok = [d->guard resetWithError:&error];
+		if (!ok)
+			os_log_error(dlog(), "reset via held device failed: %{public}@", error);
+		release_guard(d);
+		return ok;
+	}
 	io_service_t svc = find_device_service();
 	if (!svc)
 		return false;
@@ -227,6 +297,7 @@ static bool try_start(l8_device *d, int32_t *err_out) {
 	d->engine = e;
 	d->gen = sess->gen;
 	d->session_device_id = dev_id;
+	acquire_guard(d);
 	double now = l8_host_seconds();
 	set_status(d, ^(l8_device_status *s) {
 	  s->usb_streaming = true;
@@ -280,7 +351,7 @@ static void connect_attempt(l8_device *d) {
 	  s->takeovers++;
 	});
 	uint64_t old_id = current_device_id();
-	if (reenumerate_device() && !reclaim(d, RECLAIM_WINDOW_S, old_id, &err))
+	if (reenumerate_device(d) && !reclaim(d, RECLAIM_WINDOW_S, old_id, &err))
 		os_log_error(dlog(), "takeover: could not claim the interfaces after re-enumeration (0x%x)", err);
 }
 
@@ -356,6 +427,8 @@ l8_device *l8_device_create(bool takeover_enabled) {
 	                          NSEC_PER_SEC / 10);
 	dispatch_source_set_event_handler(d->timer, ^{
 	  connect_attempt(d);
+	  if (d->engine)
+		  acquire_guard(d);
 	});
 	dispatch_async(d->ctl, ^{
 	  if (d->arrival_iter)
@@ -381,6 +454,7 @@ void l8_device_destroy(l8_device *d) {
 		  l8_engine_close(d->engine);
 		  d->engine = NULL;
 	  }
+	  release_guard(d);
 	});
 	IONotificationPortDestroy(d->notify_port);
 	d->timer = nil;
@@ -407,6 +481,13 @@ void l8_device_set_test_tone(l8_device *d, double seconds) {
 		seconds = TONE_MAX_S;
 	atomic_store(&d->tone_frames_left, (int64_t)(seconds * L8_SAMPLE_RATE));
 	os_log(dlog(), "diagnostic tone %{public}s for %.0f s", seconds > 0 ? "on" : "off", seconds);
+}
+
+void l8_device_force_reenumerate(l8_device *d) {
+	dispatch_async(d->ctl, ^{
+	  os_log(dlog(), "diagnostic: re-enumerating the L-8");
+	  reenumerate_device(d);
+	});
 }
 
 void l8_device_inject_fault(l8_device *d) {

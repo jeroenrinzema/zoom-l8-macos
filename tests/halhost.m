@@ -12,7 +12,8 @@
 //   --storm N       N threads issuing random property queries during the recording
 //   --startstop N   extra client doing N rapid StartIO/StopIO cycles during recording
 //   --faults N      abort the USB stream N times while the device stays present
-//   --losses N      force N real USB losses (device re-enumeration) during recording
+//   --losses N      force N real USB losses: the driver re-enumerates the L-8 ('l8re')
+//   --zoom-resets N replay Zoom driver 1.1.2's reset N times; must be blocked (no gap)
 //   --seize-attack  another thread repeatedly opens/seizes the whole USB device, as
 //                   Chromium's libusb does on every arrival
 #import <CoreAudio/AudioServerPlugIn.h>
@@ -110,7 +111,7 @@ static const AudioObjectPropertySelector selectors[] = {
     kAudioDevicePropertyClockIsStable, kAudioStreamPropertyIsActive, kAudioStreamPropertyDirection,
     kAudioStreamPropertyTerminalType, kAudioStreamPropertyStartingChannel, kAudioStreamPropertyLatency,
     kAudioStreamPropertyVirtualFormat, kAudioStreamPropertyPhysicalFormat, kAudioStreamPropertyAvailableVirtualFormats,
-    kAudioStreamPropertyAvailablePhysicalFormats, 'l8st', 'l8tn', 'l8tk', 'l8fi', 'xxxx', 0};
+    kAudioStreamPropertyAvailablePhysicalFormats, 'l8st', 'l8tn', 'l8tk', 'l8fi', 'l8re', 'xxxx', 0};
 
 static _Atomic uint64_t prop_calls, prop_errors_unexpected;
 
@@ -154,6 +155,7 @@ static void query(AudioObjectID obj, AudioObjectPropertySelector sel, AudioObjec
 	case 'l8tn':
 	case 'l8tk':
 	case 'l8fi':
+	case 'l8re':
 		if (out == sizeof(CFTypeRef) && *(CFTypeRef *)buf)
 			CFRelease(*(CFTypeRef *)buf);
 		break;
@@ -335,31 +337,31 @@ static void *startstop_thread(void *p) {
 	return NULL;
 }
 
-// Force a real USB loss: re-enumerate the L-8 (as Zoom's driver does when OBS attaches).
-static bool reenumerate_l8(void) {
-	CFMutableDictionaryRef m = [IOUSBHostDevice createMatchingDictionaryWithVendorID:@0x1686
-	                                                                      productID:@0x0525
-	                                                                      bcdDevice:nil
-	                                                                    deviceClass:nil
-	                                                                 deviceSubclass:nil
-	                                                                 deviceProtocol:nil
-	                                                                          speed:nil
-	                                                                 productIDArray:nil];
+// Replays Zoom driver 1.1.2's ItfAudioPlugin_USB::ReEnumerate(): IOUSBLib USBDeviceOpen
+// (non-seizing), USBDeviceReEnumerate(0), USBDeviceClose. Returns true if the reset happened.
+static bool zoom_style_reset(void) {
+	CFMutableDictionaryRef m = IOServiceMatching("IOUSBHostDevice");
+	int vid = 0x1686, pid = 0x0525;
+	CFDictionarySetValue(m, CFSTR("idVendor"), CFNumberCreate(NULL, kCFNumberIntType, &vid));
+	CFDictionarySetValue(m, CFSTR("idProduct"), CFNumberCreate(NULL, kCFNumberIntType, &pid));
 	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, m);
 	if (!svc)
 		return false;
-	IOUSBHostDevice *d = nil;
-	for (int i = 0; i < 50 && !d; i++) {
-		d = [[IOUSBHostDevice alloc] initWithIOService:svc options:0 queue:nil error:nil interestHandler:nil];
-		if (!d)
-			usleep(20000);
+	IOCFPlugInInterface **pi = NULL;
+	SInt32 score;
+	bool reset = false;
+	if (IOCreatePlugInInterfaceForService(svc, kIOUSBDeviceUserClientTypeID, kIOCFPlugInInterfaceID, &pi, &score) == 0 && pi) {
+		IOUSBDeviceInterface650 **di = NULL;
+		(*pi)->QueryInterface(pi, CFUUIDGetUUIDBytes(kIOUSBDeviceInterfaceID650), (LPVOID *)&di);
+		IODestroyPlugInInterface(pi);
+		if ((*di)->USBDeviceOpen(di) == kIOReturnSuccess) {
+			reset = (*di)->USBDeviceReEnumerate(di, 0) == kIOReturnSuccess;
+			(*di)->USBDeviceClose(di);
+		}
+		(*di)->Release(di);
 	}
 	IOObjectRelease(svc);
-	if (!d)
-		return false;
-	BOOL ok = [d resetWithError:nil];
-	[d destroy];
-	return ok;
+	return reset;
 }
 
 // What Chromium's libusb does on each arrival: open the device with seize, read, close.
@@ -444,7 +446,7 @@ int main(int argc, char **argv) {
 		const char *cmd = argv[2];
 		const char *out = NULL;
 		double seconds = 10;
-		int readers = 0, storm = 0, startstop = 0, losses = 0, faults = 0, threads = 8;
+		int readers = 0, storm = 0, startstop = 0, losses = 0, faults = 0, zoom_resets = 0, threads = 8;
 		bool tone = false, seize = false;
 		double preroll = 0.3;
 		UInt32 buffer = 512;
@@ -461,6 +463,8 @@ int main(int argc, char **argv) {
 				threads = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--startstop") && i + 1 < argc)
 				startstop = atoi(argv[++i]);
+			else if (!strcmp(argv[i], "--zoom-resets") && i + 1 < argc)
+				zoom_resets = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--faults") && i + 1 < argc)
 				faults = atoi(argv[++i]);
 			else if (!strcmp(argv[i], "--losses") && i + 1 < argc)
@@ -505,15 +509,24 @@ int main(int argc, char **argv) {
 		if (seize)
 			pthread_create(&th_seize, NULL, seize_thread, NULL);
 		for (int i = 0; i < faults; i++) {
-			usleep((useconds_t)(seconds / (faults + 1) * 1e6));
+			usleep((useconds_t)(seconds / (faults + losses + zoom_resets + 1) * 1e6));
 			set_cf_prop('l8fi', (__bridge CFNumberRef) @1);
 			printf("injected stream fault %d at %.3f s\n", i + 1, ticks_to_s(mach_absolute_time() - t0));
 		}
+		int zoom_resets_done = 0;
+		int events = faults + losses + zoom_resets;
+		double gap_s = seconds / (events + 1);
 		for (int i = 0; i < losses; i++) {
-			usleep((useconds_t)(seconds / (losses + 1) * 1e6));
-			bool ok = reenumerate_l8();
-			printf("forced USB loss %d at %.3f s: %s\n", i + 1, ticks_to_s(mach_absolute_time() - t0),
-			       ok ? "re-enumerated" : "FAILED");
+			usleep((useconds_t)(gap_s * 1e6));
+			set_cf_prop('l8re', (__bridge CFNumberRef) @1);
+			printf("forced USB loss %d at %.3f s\n", i + 1, ticks_to_s(mach_absolute_time() - t0));
+		}
+		for (int i = 0; i < zoom_resets; i++) {
+			usleep((useconds_t)(gap_s * 1e6));
+			bool done = zoom_style_reset();
+			zoom_resets_done += done;
+			printf("zoom-style reset %d at %.3f s: %s\n", i + 1, ticks_to_s(mach_absolute_time() - t0),
+			       done ? "DEVICE WAS RESET" : "blocked");
 		}
 		pthread_join(th_main, NULL);
 		atomic_store(&stop_all, true);
@@ -537,6 +550,6 @@ int main(int argc, char **argv) {
 		if (seize)
 			printf("seize attack: %llu attempts, %llu succeeded\n", seize_attempts, seize_succeeded);
 		print_status();
-		return (main_r.zts_backwards || prop_errors_unexpected) ? 1 : 0;
+		return (main_r.zts_backwards || prop_errors_unexpected || zoom_resets_done) ? 1 : 0;
 	}
 }
