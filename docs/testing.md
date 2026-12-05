@@ -87,6 +87,7 @@ Other hardware tests on the installed driver:
 
 | Test | Build | Result |
 |---|---|---|
+| **3-hour OBS recording** (one OBS recording of 10,800 s) | e307c69 | **PASS**: 10,799.872 s of audio, 0 gaps, 0 discontinuities, tone frequency error 0.000 ppm, 0 missing frames, 0 HAL skips/repeats, 0 clock resyncs, 0 USB losses, smallest margin 844 frames (18 ms). Drift: the audio track is 131 ms shorter than the recording's wall-clock time and 161 ms shorter than the video track; 30 s recordings show 135–199 ms and 64–155 ms (OBS's start offset), so drift over 3 h is at most ~68 ms (≤ 6 ppm) and indistinguishable from zero. Driver clock sampled every 5 min: phase error ≤ 0.11 ms, rate estimate 47,999.3–48,000.3 Hz, no USB stalls during the recording |
 | Long OBS recording (stopped after 1 h 29 m 36 s to install the next build) | 5813ac6 | 0 missing frames, 0 skips/resyncs, smallest margin 628 frames. Audio track 5376.277 s vs video 5376.333 s: the 56 ms difference is OBS's start offset (64–155 ms in 30 s recordings), so no audio/video drift over 90 min |
 | Second apps reading during an OBS recording: Master, then Multitrack, then Master twice at once | e307c69 | PASS: OBS recording clean, 0 HAL skips/repeats, 0 missing frames |
 | Multitrack channel order: a signal on each mixer input 1–6 in turn | 91b78c0 | Input *n* appeared only on Multitrack channel *n*+2; the other channel inputs stayed at their −90 dB noise floor. Master L/R and Ch 7 L/R carried the tone at the expected level; 0 HAL skips in 180 s |
@@ -98,5 +99,4 @@ Live-use notes from these tests: put batteries in the L-8 (or otherwise keep it 
 ### Pending
 
 - QuickTime recording while OBS restarts, in both launch orders. QuickTime records from the device saved in its own preferences, which on the test Mac was Zoom's L-8 device; that device is idle while our driver owns the L-8, so every QuickTime recording failed (the built-in microphone was never actually used). The test now points QuickTime at our Master device for its duration and restores the setting.
-- 3-hour OBS recording with drift measurement on e307c69. (Driver level, test host: tone frequency error 0.000 ppm against the L-8 clock over 3 h; the L-8 runs at +0.05 ppm against the Mac host clock, measured directly over 60 s.)
 - Unplug/replug with batteries in the L-8 (expected: a gap only as long as the cable is out).
