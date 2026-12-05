@@ -54,6 +54,7 @@ through the mixer hardware. `build/l8verify` fits both tones every 10 ms and fai
 - **Stale loss events.** A loss event from an old USB session could tear down a new one. Fixed: each session gets its own generation number.
 - **Clock stuck in "early" mode inside coreaudiod** (found by the OBS cycles, build 323c67d). In the Core Audio driver helper, USB completions are handled in batches; the asymmetric outlier rules then kept the loop in its early state for ~30 min with a frozen rate, and recordings that started while Spotify launched had misaligned reads in their first seconds. Reproduced in a unit test (batched completions with 50–300 ms stalls: old loop pinned at −300 ppm, 150–190 ms behind the data). Fixed in fd27d9e: the loop is fed the earliest completion of each 100 ms window; batched simulation: rate within 1.4 ppm, at most 2 frames behind the data.
 - **Audio lost while the driver helper is throttled** (found by the OBS cycles, build fd27d9e). While no app does IO, macOS caps the helper's priority, and app launches/quits then delay our USB completions by up to 449 ms (50 of 51 logged stalls began with IO stopped). The 43 ms transfer queue ran dry, L-8 audio was lost, and recordings starting right after had gaps and a clock resync. Fixed in 5813ac6: 683 ms of transfers stay queued at the USB controller, which keeps filling them by DMA during a stall.
+- **False HAL-skip alarms with several apps on one device** (found while a second app read Master next to OBS, build 91b78c0). HAL reads a device's input as one sequence and splits it between clients ([S, S+344) for one, [S+344, S+512) for the other), so tracking continuity per client reported a jump on every cycle (189 in one second) although OBS's recording was clean. Fixed in e307c69: continuity is tracked per device.
 
 ### Installed driver (coreaudiod), hardware, OBS 33.0.3, macOS 26
 
@@ -72,13 +73,30 @@ Every cycle: launch OBS with the saved L8Test profile/collection (source = our d
 | **5813ac6** | Spotify + Splitwave open | **19/20** | one 10 ms block of zeros (below) |
 | **5813ac6** | Splitwave open | **20/20** | — |
 | **5813ac6** | Spotify open | **20/20** | — |
+| **e307c69 (final)** | Spotify launched and quit with OBS | **20/20** | — |
+| **e307c69 (final)** | Apps closed | **20/20** | — |
+| **e307c69 (final)** | Spotify + Splitwave open | **20/20** | — |
+| **e307c69 (final)** | Splitwave open | **20/20** | — |
+| **e307c69 (final)** | Spotify open | **20/20** | — |
 
-On 5813ac6, across all 100 recordings (99 passed): 0 missing frames, 0 clock resyncs, 0 USB losses, 0 HAL input-time skips or repeats, smallest data margin 889 frames (18.5 ms) beyond any read, no manual intervention. First audio 0.89–1.07 s after launch; OBS exits 144–173 ms after quit.
+On the final build e307c69 (Master + Multitrack devices), across all 100 recordings: 100 passed, 0 missing frames, 0 clock resyncs, 0 USB losses, 0 HAL input-time skips or repeats, smallest data margin 997 frames (21 ms) beyond any read, no manual intervention. First audio 0.89–1.06 s after launch; OBS exits 145–183 ms after quit; audio track 64–155 ms shorter than the video track (OBS starting its audio after the video).
 
-The one failure on 5813ac6 is a 10 ms block of exact zeros followed by a ≈1536-sample offset, 2.7 s into a recording. Every read HAL made from the driver for that recording was contiguous and complete, and neither coreaudiod nor OBS logged an overload, so the zeros were inserted downstream of the driver (most likely OBS's Core Audio client re-aligning after its IO thread ran late). Not reproduced in 40 further cycles with Splitwave or Spotify open.
+On 5813ac6 the same 100 cycles gave 99 passes. The one failure is a 10 ms block of exact zeros followed by a ≈1536-sample offset, 2.7 s into a recording with Spotify and Splitwave open. Every read HAL made from the driver for that recording was contiguous and complete, and neither coreaudiod nor OBS logged an overload, so the zeros were inserted downstream of the driver (most likely OBS's Core Audio client re-aligning after its IO thread ran late). Not reproduced in the 142 OBS cycles after it.
+
+Other hardware tests on the installed driver:
+
+| Test | Build | Result |
+|---|---|---|
+| Long OBS recording (stopped after 1 h 29 m 36 s to install the next build) | 5813ac6 | 0 missing frames, 0 skips/resyncs, smallest margin 628 frames. Audio track 5376.277 s vs video 5376.333 s: the 56 ms difference is OBS's start offset (64–155 ms in 30 s recordings), so no audio/video drift over 90 min |
+| Second apps reading during an OBS recording: Master, then Multitrack, then Master twice at once | e307c69 | PASS: OBS recording clean, 0 HAL skips/repeats, 0 missing frames |
+| Multitrack channel order: a signal on each mixer input 1–6 in turn | 91b78c0 | Input *n* appeared only on Multitrack channel *n*+2; the other channel inputs stayed at their −90 dB noise floor. Master L/R and Ch 7 L/R carried the tone at the expected level; 0 HAL skips in 180 s |
+| AVFoundation capture (QuickTime's API) from Master and Multitrack | 91b78c0 | Both recorded without error |
+| Physical unplug/replug during an OBS recording, twice | 91b78c0 | The L-8 is USB-powered: unplugging switches it off and it reboots on replug. The driver delivered clean silence while it was gone and streamed again 89 ms after the L-8 reappeared (first test), without any action in OBS. After a cold boot the L-8 connects once, sends no audio for 3–4 s, disconnects itself and reconnects; the driver followed that reconnect within 65 ms and 61 ms. Zoom's driver and ChatGPT tried to open the L-8 on arrival and were refused. After the reboot the mixer passed no channel 7 signal to Master until its faders were moved |
+
+Live-use notes from these tests: put batteries in the L-8 (or otherwise keep it powered) so a pulled cable does not reboot the mixer, and after any reboot move each fader once before going live.
 
 ### Pending
 
-- QuickTime recording while OBS restarts, in both launch orders. Blocked: QuickTime on the test Mac cannot record from any microphone (the built-in one fails too), probably missing microphone permission. On macOS 26 QuickTime's scripting cannot select a recording device or preset, so the test makes our device the default input for its duration.
-- 3-hour OBS recording with drift measurement. (Driver level, test host: tone frequency error 0.000 ppm against the L-8 clock over 3 h; the L-8 runs at +0.05 ppm against the Mac host clock, measured directly over 60 s.)
-- Physical unplug/replug (needs someone at the mixer).
+- QuickTime recording while OBS restarts, in both launch orders. QuickTime records from the device saved in its own preferences, which on the test Mac was Zoom's L-8 device; that device is idle while our driver owns the L-8, so every QuickTime recording failed (the built-in microphone was never actually used). The test now points QuickTime at our Master device for its duration and restores the setting.
+- 3-hour OBS recording with drift measurement on e307c69. (Driver level, test host: tone frequency error 0.000 ppm against the L-8 clock over 3 h; the L-8 runs at +0.05 ppm against the Mac host clock, measured directly over 60 s.)
+- Unplug/replug with batteries in the L-8 (expected: a gap only as long as the cable is out).
