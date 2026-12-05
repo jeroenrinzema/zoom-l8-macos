@@ -1,10 +1,14 @@
-// Core Audio AudioServerPlugIn exposing the Zoom L-8 Master L/R as a stereo input.
+// Core Audio AudioServerPlugIn exposing the Zoom L-8 as two input devices:
+//   Master      Master L/R; the stereo input that can be the default device
+//   Multitrack  the 12 recording channels: Master L/R, Ch 1..6, Ch 7 L/R, Ch 8 L/R
 //
-// Object model: plug-in (1) -> device (2) -> input stream (3).
-// The device is published for as long as the plug-in is loaded, with a fixed UID, so
-// apps (OBS) can always reopen their saved source. While the L-8 is absent the device
-// delivers silence on a continuously running clock; when it returns, audio resumes
-// without restarting IO.
+// Object model: plug-in (1) -> Master device (2) -> input stream (3)
+//                           -> Multitrack device (4) -> input stream (5).
+// Both devices are published for as long as the plug-in is loaded, with fixed UIDs, so
+// apps (OBS) can always reopen their saved source. They read the same capture ring on the
+// same clock, so a sample position means the same instant on both; each device has its
+// own IO state. While the L-8 is absent the devices deliver silence on a continuously
+// running clock; when it returns, audio resumes without restarting IO.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -16,14 +20,17 @@
 #include "l8_device.h"
 
 #define kPlugIn_BundleID "nl.jeroenrinzema.zoom-l8.driver"
-#define kDevice_UID "nl.jeroenrinzema.zoom-l8.master"
 #define kDevice_ModelUID "nl.jeroenrinzema.zoom-l8.model"
-#define kDevice_Name "Zoom L-8 Master (zoom-l8-macos)"
 #define kManufacturer "zoom-l8-macos"
 
-enum { kObjectID_PlugIn = kAudioObjectPlugInObject, kObjectID_Device = 2, kObjectID_Stream = 3 };
+enum {
+	kObjectID_PlugIn = kAudioObjectPlugInObject,
+	kObjectID_Master = 2,
+	kObjectID_MasterStream = 3,
+	kObjectID_Multitrack = 4,
+	kObjectID_MultitrackStream = 5,
+};
 
-#define kChannels 2
 #define kSampleRate 48000.0
 #define kZeroTimeStampPeriod 16384
 // Measured USB completion lateness reaches 12 ms under scheduling stalls; 32 ms keeps
@@ -54,21 +61,80 @@ static AudioServerPlugInHostRef gHost;
 static l8_device *gDevice;
 static _Atomic uint32_t gRefCount = 1;
 static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
-static UInt32 gIORunning;       // StartIO refcount (guarded by gStateMutex)
-static _Atomic int64_t gIOAnchorTL; // timeline position of HAL sample time 0
-static _Atomic uint32_t gClients;
-// last zero timestamp handed out, so repeated queries in one period agree exactly
-static pthread_mutex_t gZTSMutex = PTHREAD_MUTEX_INITIALIZER;
-static int64_t gZTSIndex = -1;
-static uint64_t gZTSHost;
-// IO statistics
-static _Atomic uint64_t gFramesRead, gFramesMissingFuture, gFramesMissingPast, gFramesMissingGap, gIOCycles;
-// Continuity of the sample times HAL asks for, per client: HAL reads each client's input
-// contiguously unless it skips (IO overload) or the timeline confuses it. A jump here is
-// an audible glitch in that client's recording even when every frame we returned was valid.
-#define kIOTrackSlots 16
+
+// A published Core Audio device: identity plus its own IO state.
 typedef struct {
-	UInt32 client; // 0 = free
+	AudioObjectID id, stream;
+	CFStringRef uid, name;
+	const char *key; // status-key prefix and log name
+	UInt32 channels; // capture ring channels [0, channels)
+	bool master;     // can be the default input; owns the custom properties
+	UInt32 io_running;         // StartIO refcount (guarded by gStateMutex)
+	_Atomic int64_t anchor_tl; // timeline position of this device's HAL sample time 0
+	_Atomic uint32_t clients;
+	_Atomic uint64_t io_cycles;
+	// last zero timestamp handed out, so repeated queries in one period agree exactly
+	pthread_mutex_t zts_mutex;
+	int64_t zts_index;
+	uint64_t zts_host;
+} hal_device;
+
+// Capture ring channels in slot order; input element n of a device is entry n-1.
+static const CFStringRef kChannelNames[L8_RING_CHANNELS] = {
+    CFSTR("Master L"), CFSTR("Master R"), CFSTR("Ch 1"),   CFSTR("Ch 2"),   CFSTR("Ch 3"),   CFSTR("Ch 4"),
+    CFSTR("Ch 5"),     CFSTR("Ch 6"),     CFSTR("Ch 7 L"), CFSTR("Ch 7 R"), CFSTR("Ch 8 L"), CFSTR("Ch 8 R"),
+};
+
+static hal_device gDevices[] = {
+    {
+        .id = kObjectID_Master,
+        .stream = kObjectID_MasterStream,
+        .uid = CFSTR("nl.jeroenrinzema.zoom-l8.master"),
+        .name = CFSTR("Zoom L-8 Master (zoom-l8-macos)"),
+        .key = "master",
+        .channels = 2,
+        .master = true,
+        .zts_mutex = PTHREAD_MUTEX_INITIALIZER,
+        .zts_index = -1,
+    },
+    {
+        .id = kObjectID_Multitrack,
+        .stream = kObjectID_MultitrackStream,
+        .uid = CFSTR("nl.jeroenrinzema.zoom-l8.multitrack"),
+        .name = CFSTR("Zoom L-8 Multitrack (zoom-l8-macos)"),
+        .key = "multitrack",
+        .channels = L8_RING_CHANNELS,
+        .master = false,
+        .zts_mutex = PTHREAD_MUTEX_INITIALIZER,
+        .zts_index = -1,
+    },
+};
+#define kDeviceCount (sizeof gDevices / sizeof *gDevices)
+
+static hal_device *device_for(AudioObjectID id) {
+	for (size_t i = 0; i < kDeviceCount; i++)
+		if (gDevices[i].id == id)
+			return &gDevices[i];
+	return NULL;
+}
+
+static hal_device *stream_owner(AudioObjectID stream) {
+	for (size_t i = 0; i < kDeviceCount; i++)
+		if (gDevices[i].stream == stream)
+			return &gDevices[i];
+	return NULL;
+}
+
+// IO statistics, summed over both devices
+static _Atomic uint64_t gFramesRead, gFramesMissingFuture, gFramesMissingPast, gFramesMissingGap;
+// Continuity of the sample times HAL asks for, per device and client: HAL reads each
+// client's input contiguously unless it skips (IO overload) or the timeline confuses it. A
+// jump here is an audible glitch in that client's recording even when every frame we
+// returned was valid.
+#define kIOTrackSlots 32
+typedef struct {
+	AudioObjectID device; // 0 = free
+	UInt32 client;
 	double next_sample;
 	double last_t;
 } io_track;
@@ -79,15 +145,15 @@ static _Atomic int64_t gIOLastJump;   // frames, + = skipped ahead
 static _Atomic double gIOLastJumpT;   // host seconds
 static _Atomic int64_t gIOMinMargin = INT64_MAX; // smallest frames of data beyond a read's end
 
-static AudioStreamBasicDescription stream_format(void) {
+static AudioStreamBasicDescription stream_format(UInt32 channels) {
 	AudioStreamBasicDescription f = {0};
 	f.mSampleRate = kSampleRate;
 	f.mFormatID = kAudioFormatLinearPCM;
 	f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked;
-	f.mBytesPerPacket = 4 * kChannels;
+	f.mBytesPerPacket = 4 * channels;
 	f.mFramesPerPacket = 1;
-	f.mBytesPerFrame = 4 * kChannels;
-	f.mChannelsPerFrame = kChannels;
+	f.mBytesPerFrame = 4 * channels;
+	f.mChannelsPerFrame = channels;
 	f.mBitsPerChannel = 32;
 	return f;
 }
@@ -226,17 +292,19 @@ static OSStatus L8_DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID id)
 }
 static OSStatus L8_AddDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID id, const AudioServerPlugInClientInfo *ci) {
 	(void)ci;
-	if (d != gDriverRef || id != kObjectID_Device)
+	hal_device *dv = device_for(id);
+	if (d != gDriverRef || !dv)
 		return kAudioHardwareBadObjectError;
-	atomic_fetch_add(&gClients, 1);
+	atomic_fetch_add(&dv->clients, 1);
 	return 0;
 }
 static OSStatus L8_RemoveDeviceClient(AudioServerPlugInDriverRef d, AudioObjectID id, const AudioServerPlugInClientInfo *ci) {
 	(void)ci;
-	if (d != gDriverRef || id != kObjectID_Device)
+	hal_device *dv = device_for(id);
+	if (d != gDriverRef || !dv)
 		return kAudioHardwareBadObjectError;
-	uint32_t old = atomic_load(&gClients);
-	while (old > 0 && !atomic_compare_exchange_weak(&gClients, &old, old - 1)) {
+	uint32_t old = atomic_load(&dv->clients);
+	while (old > 0 && !atomic_compare_exchange_weak(&dv->clients, &old, old - 1)) {
 	}
 	return 0;
 }
@@ -264,7 +332,7 @@ static const AudioServerPlugInCustomPropertyInfo gCustomProps[] = {
      kAudioServerPlugInCustomPropertyDataTypeNone},
 };
 
-static bool device_has(const AudioObjectPropertyAddress *a) {
+static bool device_has(const hal_device *dv, const AudioObjectPropertyAddress *a) {
 	switch (a->mSelector) {
 	case kAudioObjectPropertyBaseClass:
 	case kAudioObjectPropertyClass:
@@ -272,7 +340,6 @@ static bool device_has(const AudioObjectPropertyAddress *a) {
 	case kAudioObjectPropertyName:
 	case kAudioObjectPropertyManufacturer:
 	case kAudioObjectPropertyOwnedObjects:
-	case kAudioObjectPropertyCustomPropertyInfoList:
 	case kAudioDevicePropertyDeviceUID:
 	case kAudioDevicePropertyModelUID:
 	case kAudioDevicePropertyTransportType:
@@ -292,14 +359,16 @@ static bool device_has(const AudioObjectPropertyAddress *a) {
 	case kAudioDevicePropertyPreferredChannelsForStereo:
 	case kAudioDevicePropertyZeroTimeStampPeriod:
 	case kAudioDevicePropertyClockIsStable:
+		return true;
+	case kAudioObjectPropertyCustomPropertyInfoList:
 	case kL8Prop_Status:
 	case kL8Prop_TestTone:
 	case kL8Prop_Takeover:
 	case kL8Prop_InjectFault:
 	case kL8Prop_Reenumerate:
-		return true;
+		return dv->master;
 	case kAudioObjectPropertyElementName:
-		return a->mScope == kAudioObjectPropertyScopeInput && a->mElement >= 1 && a->mElement <= kChannels;
+		return a->mScope == kAudioObjectPropertyScopeInput && a->mElement >= 1 && a->mElement <= dv->channels;
 	}
 	return false;
 }
@@ -344,14 +413,13 @@ static Boolean L8_HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, p
 	(void)pid;
 	if (d != gDriverRef || !a)
 		return false;
-	switch (obj) {
-	case kObjectID_PlugIn:
+	if (obj == kObjectID_PlugIn)
 		return plugin_has(a);
-	case kObjectID_Device:
-		return device_has(a);
-	case kObjectID_Stream:
+	const hal_device *dv = device_for(obj);
+	if (dv)
+		return device_has(dv, a);
+	if (stream_owner(obj))
 		return stream_has(a);
-	}
 	return false;
 }
 
@@ -360,11 +428,11 @@ static OSStatus L8_IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectI
 	if (!L8_HasProperty(d, obj, pid, a) || !out)
 		return kAudioHardwareUnknownPropertyError;
 	*out = false;
-	if (obj == kObjectID_Device)
+	if (device_for(obj))
 		*out = a->mSelector == kAudioDevicePropertyNominalSampleRate || a->mSelector == kL8Prop_TestTone ||
 		       a->mSelector == kL8Prop_Takeover || a->mSelector == kL8Prop_InjectFault ||
 		       a->mSelector == kL8Prop_Reenumerate;
-	else if (obj == kObjectID_Stream)
+	else if (stream_owner(obj))
 		*out = a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
 		       a->mSelector == kAudioStreamPropertyIsActive;
 	return 0;
@@ -374,19 +442,20 @@ static OSStatus L8_IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectI
 // of a kAudioObjectPropertyOwnedObjects query (HAL filters e.g. for controls only).
 static UInt32 owned_count(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, const void *qdata) {
 	AudioClassID child;
+	UInt32 n;
 	if (obj == kObjectID_PlugIn)
-		child = kAudioDeviceClassID;
-	else if (obj == kObjectID_Device &&
+		child = kAudioDeviceClassID, n = kDeviceCount;
+	else if (device_for(obj) &&
 	         (a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeInput))
-		child = kAudioStreamClassID;
+		child = kAudioStreamClassID, n = 1;
 	else
 		return 0;
 	if (!qdata || qsize < sizeof(AudioClassID))
-		return 1;
+		return n;
 	const AudioClassID *q = qdata;
 	for (UInt32 i = 0; i < qsize / sizeof(AudioClassID); i++)
 		if (q[i] == child || q[i] == kAudioObjectClassID)
-			return 1;
+			return n;
 	return 0;
 }
 
@@ -413,7 +482,7 @@ static OSStatus property_size(AudioObjectID obj, const AudioObjectPropertyAddres
 		*out = owned_count(obj, a, qsize, qdata) * sizeof(AudioObjectID);
 		return 0;
 	case kAudioPlugInPropertyDeviceList:
-		*out = sizeof(AudioObjectID);
+		*out = kDeviceCount * sizeof(AudioObjectID);
 		return 0;
 	case kAudioPlugInPropertyTranslateUIDToDevice:
 		*out = sizeof(AudioObjectID);
@@ -469,6 +538,16 @@ static OSStatus L8_GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObject
 	return property_size(obj, a, qsize, qdata, out);
 }
 
+// Adds "<device key>_<key>" = number to a status dictionary.
+static void put_device_num(CFMutableDictionaryRef dict, const hal_device *dv, const char *key, CFNumberType type,
+                           const void *value) {
+	CFStringRef k = CFStringCreateWithFormat(NULL, NULL, CFSTR("%s_%s"), dv->key, key);
+	CFNumberRef n = CFNumberCreate(NULL, type, value);
+	CFDictionarySetValue(dict, k, n);
+	CFRelease(n);
+	CFRelease(k);
+}
+
 static CFDictionaryRef copy_status(void) {
 	l8_device_status s;
 	l8_device_get_status(gDevice, &s);
@@ -507,9 +586,24 @@ static CFDictionaryRef copy_status(void) {
 	PUT_NUM("clock_rate", kCFNumberFloat64Type, s.clock_rate);
 	PUT_NUM("tone_remaining_s", kCFNumberFloat64Type, s.tone_remaining_s);
 	PUT_NUM("seconds_since_change", kCFNumberFloat64Type, s.last_change_s > 0 ? l8_host_seconds() - s.last_change_s : -1.0);
-	PUT_NUM("io_running", kCFNumberSInt32Type, (int32_t)gIORunning);
-	PUT_NUM("clients", kCFNumberSInt32Type, (int32_t)atomic_load(&gClients));
-	PUT_NUM("io_cycles", kCFNumberSInt64Type, (int64_t)atomic_load(&gIOCycles));
+	// per device, then the totals under the original keys
+	int32_t io_running = 0, clients = 0;
+	int64_t io_cycles = 0;
+	for (size_t i = 0; i < kDeviceCount; i++) {
+		const hal_device *dv = &gDevices[i];
+		pthread_mutex_lock(&gStateMutex);
+		int32_t r = (int32_t)dv->io_running;
+		pthread_mutex_unlock(&gStateMutex);
+		int32_t c = (int32_t)atomic_load(&dv->clients);
+		int64_t n = (int64_t)atomic_load(&dv->io_cycles);
+		put_device_num(dict, dv, "io_running", kCFNumberSInt32Type, &r);
+		put_device_num(dict, dv, "clients", kCFNumberSInt32Type, &c);
+		put_device_num(dict, dv, "io_cycles", kCFNumberSInt64Type, &n);
+		io_running += r, clients += c, io_cycles += n;
+	}
+	PUT_NUM("io_running", kCFNumberSInt32Type, io_running);
+	PUT_NUM("clients", kCFNumberSInt32Type, clients);
+	PUT_NUM("io_cycles", kCFNumberSInt64Type, io_cycles);
 	PUT_NUM("frames_read", kCFNumberSInt64Type, (int64_t)atomic_load(&gFramesRead));
 	PUT_NUM("frames_missing_future", kCFNumberSInt64Type, (int64_t)atomic_load(&gFramesMissingFuture));
 	PUT_NUM("frames_missing_past", kCFNumberSInt64Type, (int64_t)atomic_load(&gFramesMissingPast));
@@ -549,8 +643,8 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 	if (!outData)
 		return kAudioHardwareIllegalOperationError;
 
-	switch (obj) {
-	case kObjectID_PlugIn:
+	const hal_device *dv = device_for(obj), *sv = stream_owner(obj);
+	if (obj == kObjectID_PlugIn) {
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass:
 			REQUIRE_SIZE(sizeof(AudioClassID));
@@ -570,25 +664,29 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 			return 0;
 		case kAudioObjectPropertyOwnedObjects:
 		case kAudioPlugInPropertyDeviceList:
-			REQUIRE_SIZE(sizeof(AudioObjectID));
-			*(AudioObjectID *)outData = kObjectID_Device;
+			// sz holds every device (the only owned objects) or, for a non-matching class
+			// qualifier, none, which returned above
+			REQUIRE_SIZE(sz);
+			for (size_t i = 0; i < kDeviceCount; i++)
+				((AudioObjectID *)outData)[i] = gDevices[i].id;
 			return 0;
-		case kAudioPlugInPropertyTranslateUIDToDevice:
+		case kAudioPlugInPropertyTranslateUIDToDevice: {
 			REQUIRE_SIZE(sizeof(AudioObjectID));
-			*(AudioObjectID *)outData = (qsize == sizeof(CFStringRef) && qdata && *(CFStringRef *)qdata &&
-			                             CFGetTypeID(*(CFStringRef *)qdata) == CFStringGetTypeID() &&
-			                             CFStringCompare(*(CFStringRef *)qdata, CFSTR(kDevice_UID), 0) == kCFCompareEqualTo)
-			                                ? kObjectID_Device
-			                                : kAudioObjectUnknown;
+			AudioObjectID found = kAudioObjectUnknown;
+			CFStringRef uid = qsize == sizeof(CFStringRef) && qdata ? *(CFStringRef *)qdata : NULL;
+			if (uid && CFGetTypeID(uid) == CFStringGetTypeID())
+				for (size_t i = 0; i < kDeviceCount; i++)
+					if (CFStringCompare(uid, gDevices[i].uid, 0) == kCFCompareEqualTo)
+						found = gDevices[i].id;
+			*(AudioObjectID *)outData = found;
 			return 0;
+		}
 		case kAudioPlugInPropertyResourceBundle:
 			REQUIRE_SIZE(sizeof(CFStringRef));
 			*(CFStringRef *)outData = CFSTR("");
 			return 0;
 		}
-		break;
-
-	case kObjectID_Device:
+	} else if (dv) {
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass:
 			REQUIRE_SIZE(sizeof(AudioClassID));
@@ -604,7 +702,7 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 			return 0;
 		case kAudioObjectPropertyName:
 			REQUIRE_SIZE(sizeof(CFStringRef));
-			*(CFStringRef *)outData = CFSTR(kDevice_Name);
+			*(CFStringRef *)outData = dv->name;
 			return 0;
 		case kAudioObjectPropertyManufacturer:
 			REQUIRE_SIZE(sizeof(CFStringRef));
@@ -612,12 +710,12 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 			return 0;
 		case kAudioObjectPropertyElementName:
 			REQUIRE_SIZE(sizeof(CFStringRef));
-			*(CFStringRef *)outData = a->mElement == 1 ? CFSTR("Master L") : CFSTR("Master R");
+			*(CFStringRef *)outData = kChannelNames[a->mElement - 1];
 			return 0;
 		case kAudioObjectPropertyOwnedObjects:
 		case kAudioDevicePropertyStreams:
 			REQUIRE_SIZE(sizeof(AudioObjectID));
-			*(AudioObjectID *)outData = kObjectID_Stream;
+			*(AudioObjectID *)outData = dv->stream;
 			return 0;
 		case kAudioObjectPropertyCustomPropertyInfoList:
 			REQUIRE_SIZE(sizeof gCustomProps);
@@ -625,7 +723,7 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 			return 0;
 		case kAudioDevicePropertyDeviceUID:
 			REQUIRE_SIZE(sizeof(CFStringRef));
-			*(CFStringRef *)outData = CFSTR(kDevice_UID);
+			*(CFStringRef *)outData = dv->uid;
 			return 0;
 		case kAudioDevicePropertyModelUID:
 			REQUIRE_SIZE(sizeof(CFStringRef));
@@ -637,7 +735,7 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 			return 0;
 		case kAudioDevicePropertyRelatedDevices:
 			REQUIRE_SIZE(sizeof(AudioObjectID));
-			*(AudioObjectID *)outData = kObjectID_Device;
+			*(AudioObjectID *)outData = dv->id;
 			return 0;
 		case kAudioDevicePropertyClockDomain:
 			REQUIRE_SIZE(sizeof(UInt32));
@@ -650,12 +748,12 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 		case kAudioDevicePropertyDeviceIsRunning:
 			REQUIRE_SIZE(sizeof(UInt32));
 			pthread_mutex_lock(&gStateMutex);
-			*(UInt32 *)outData = gIORunning > 0;
+			*(UInt32 *)outData = dv->io_running > 0;
 			pthread_mutex_unlock(&gStateMutex);
 			return 0;
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 			REQUIRE_SIZE(sizeof(UInt32));
-			*(UInt32 *)outData = a->mScope == kAudioObjectPropertyScopeInput;
+			*(UInt32 *)outData = dv->master && a->mScope == kAudioObjectPropertyScopeInput;
 			return 0;
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
 			REQUIRE_SIZE(sizeof(UInt32));
@@ -721,9 +819,7 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 			return 0;
 		}
 		}
-		break;
-
-	case kObjectID_Stream:
+	} else if (sv) {
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass:
 			REQUIRE_SIZE(sizeof(AudioClassID));
@@ -735,7 +831,7 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 			return 0;
 		case kAudioObjectPropertyOwner:
 			REQUIRE_SIZE(sizeof(AudioObjectID));
-			*(AudioObjectID *)outData = kObjectID_Device;
+			*(AudioObjectID *)outData = sv->id;
 			return 0;
 		case kAudioStreamPropertyIsActive:
 			REQUIRE_SIZE(sizeof(UInt32));
@@ -760,24 +856,23 @@ static OSStatus L8_GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 		case kAudioStreamPropertyVirtualFormat:
 		case kAudioStreamPropertyPhysicalFormat:
 			REQUIRE_SIZE(sizeof(AudioStreamBasicDescription));
-			*(AudioStreamBasicDescription *)outData = stream_format();
+			*(AudioStreamBasicDescription *)outData = stream_format(sv->channels);
 			return 0;
 		case kAudioStreamPropertyAvailableVirtualFormats:
 		case kAudioStreamPropertyAvailablePhysicalFormats: {
 			REQUIRE_SIZE(sizeof(AudioStreamRangedDescription));
 			AudioStreamRangedDescription *r = outData;
-			r->mFormat = stream_format();
+			r->mFormat = stream_format(sv->channels);
 			r->mSampleRateRange.mMinimum = r->mSampleRateRange.mMaximum = kSampleRate;
 			return 0;
 		}
 		}
-		break;
 	}
 	return kAudioHardwareUnknownPropertyError;
 }
 
-static bool format_is_ours(const AudioStreamBasicDescription *f) {
-	AudioStreamBasicDescription o = stream_format();
+static bool format_is_ours(const AudioStreamBasicDescription *f, UInt32 channels) {
+	AudioStreamBasicDescription o = stream_format(channels);
 	return f->mSampleRate == o.mSampleRate && f->mFormatID == o.mFormatID && f->mChannelsPerFrame == o.mChannelsPerFrame &&
 	       f->mBitsPerChannel == o.mBitsPerChannel && (f->mFormatFlags & kAudioFormatFlagIsFloat);
 }
@@ -803,7 +898,7 @@ static OSStatus L8_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 	case kAudioStreamPropertyPhysicalFormat:
 		if (inDataSize != sizeof(AudioStreamBasicDescription))
 			return kAudioHardwareBadPropertySizeError;
-		return format_is_ours(inData) ? 0 : kAudioDeviceUnsupportedFormatError;
+		return format_is_ours(inData, stream_owner(obj)->channels) ? 0 : kAudioDeviceUnsupportedFormatError;
 	case kAudioStreamPropertyIsActive:
 		return inDataSize == sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
 	case kL8Prop_TestTone: {
@@ -816,7 +911,7 @@ static OSStatus L8_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 		l8_device_set_test_tone(gDevice, seconds);
 		AudioObjectPropertyAddress changed = {kL8Prop_TestTone, kAudioObjectPropertyScopeGlobal,
 		                                      kAudioObjectPropertyElementMain};
-		gHost->PropertiesChanged(gHost, kObjectID_Device, 1, &changed);
+		gHost->PropertiesChanged(gHost, kObjectID_Master, 1, &changed);
 		return 0;
 	}
 	case kL8Prop_InjectFault:
@@ -839,7 +934,7 @@ static OSStatus L8_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 		gHost->WriteToStorage(gHost, kStorageKey_Takeover, v);
 		AudioObjectPropertyAddress changed = {kL8Prop_Takeover, kAudioObjectPropertyScopeGlobal,
 		                                      kAudioObjectPropertyElementMain};
-		gHost->PropertiesChanged(gHost, kObjectID_Device, 1, &changed);
+		gHost->PropertiesChanged(gHost, kObjectID_Master, 1, &changed);
 		return 0;
 	}
 	}
@@ -851,18 +946,19 @@ static OSStatus L8_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o
 
 static OSStatus L8_StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client) {
 	(void)client;
-	if (d != gDriverRef || dev != kObjectID_Device)
+	hal_device *dv = device_for(dev);
+	if (d != gDriverRef || !dv)
 		return kAudioHardwareBadObjectError;
 	pthread_mutex_lock(&gStateMutex);
-	if (gIORunning++ == 0) {
+	if (dv->io_running++ == 0) {
 		// HAL sample time 0 = the current timeline position. The timeline keeps running
 		// whether or not USB is connected, so this is always valid.
 		int64_t anchor = (int64_t)floor(l8_clock_tl_at(l8_device_clock(gDevice), l8_host_seconds()));
-		atomic_store(&gIOAnchorTL, anchor);
-		pthread_mutex_lock(&gZTSMutex);
-		gZTSIndex = -1;
-		pthread_mutex_unlock(&gZTSMutex);
-		os_log(plog(), "IO started");
+		atomic_store(&dv->anchor_tl, anchor);
+		pthread_mutex_lock(&dv->zts_mutex);
+		dv->zts_index = -1;
+		pthread_mutex_unlock(&dv->zts_mutex);
+		os_log(plog(), "%{public}s: IO started", dv->key);
 	}
 	pthread_mutex_unlock(&gStateMutex);
 	return 0;
@@ -870,11 +966,12 @@ static OSStatus L8_StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt
 
 static OSStatus L8_StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client) {
 	(void)client;
-	if (d != gDriverRef || dev != kObjectID_Device)
+	hal_device *dv = device_for(dev);
+	if (d != gDriverRef || !dv)
 		return kAudioHardwareBadObjectError;
 	pthread_mutex_lock(&gStateMutex);
-	if (gIORunning > 0 && --gIORunning == 0)
-		os_log(plog(), "IO stopped");
+	if (dv->io_running > 0 && --dv->io_running == 0)
+		os_log(plog(), "%{public}s: IO stopped", dv->key);
 	pthread_mutex_unlock(&gStateMutex);
 	return 0;
 }
@@ -882,27 +979,28 @@ static OSStatus L8_StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt3
 static OSStatus L8_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, Float64 *outSampleTime,
                                     UInt64 *outHostTime, UInt64 *outSeed) {
 	(void)client;
-	if (d != gDriverRef || dev != kObjectID_Device)
+	hal_device *dv = device_for(dev);
+	if (d != gDriverRef || !dv)
 		return kAudioHardwareBadObjectError;
 	const l8_clock *clk = l8_device_clock(gDevice);
-	int64_t anchor = atomic_load(&gIOAnchorTL);
+	int64_t anchor = atomic_load(&dv->anchor_tl);
 	double now_tl = l8_clock_tl_at(clk, l8_host_seconds()) - (double)anchor;
 	int64_t k = now_tl > 0 ? (int64_t)floor(now_tl / kZeroTimeStampPeriod) : 0;
-	pthread_mutex_lock(&gZTSMutex);
-	if (k > gZTSIndex) {
+	pthread_mutex_lock(&dv->zts_mutex);
+	if (k > dv->zts_index) {
 		// Only ever move forward: a clock correction that nudges "now" back across a period
 		// boundary must not hand out the previous period again (HAL would see time reverse).
 		// Each period boundary's host time is computed once and then reused, so repeated
 		// queries within a period return identical values.
 		uint64_t h = l8_host_seconds_to_ticks(l8_clock_t_at(clk, (double)anchor + (double)k * kZeroTimeStampPeriod));
-		if (gZTSIndex >= 0 && k > gZTSIndex && h <= gZTSHost)
-			h = gZTSHost + 1; // never go backwards
-		gZTSIndex = k;
-		gZTSHost = h;
+		if (dv->zts_index >= 0 && k > dv->zts_index && h <= dv->zts_host)
+			h = dv->zts_host + 1; // never go backwards
+		dv->zts_index = k;
+		dv->zts_host = h;
 	}
-	*outSampleTime = (Float64)(gZTSIndex * kZeroTimeStampPeriod);
-	*outHostTime = gZTSHost;
-	pthread_mutex_unlock(&gZTSMutex);
+	*outSampleTime = (Float64)(dv->zts_index * kZeroTimeStampPeriod);
+	*outHostTime = dv->zts_host;
+	pthread_mutex_unlock(&dv->zts_mutex);
 	*outSeed = 1; // the timeline never jumps
 	return 0;
 }
@@ -910,7 +1008,7 @@ static OSStatus L8_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID 
 static OSStatus L8_WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op,
                                      Boolean *outWillDo, Boolean *outInPlace) {
 	(void)client;
-	if (d != gDriverRef || dev != kObjectID_Device)
+	if (d != gDriverRef || !device_for(dev))
 		return kAudioHardwareBadObjectError;
 	bool will = op == kAudioServerPlugInIOOperationReadInput;
 	if (outWillDo)
@@ -923,17 +1021,17 @@ static OSStatus L8_WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID
 static OSStatus L8_BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 c, UInt32 op, UInt32 n,
                                     const AudioServerPlugInIOCycleInfo *ci) {
 	(void)c, (void)op, (void)n, (void)ci;
-	return (d == gDriverRef && dev == kObjectID_Device) ? 0 : kAudioHardwareBadObjectError;
+	return (d == gDriverRef && device_for(dev)) ? 0 : kAudioHardwareBadObjectError;
 }
 
-// Count jumps in the sample times HAL requests for one client. A client that has not read
-// for 0.5 s (IO stopped and restarted) starts fresh instead of counting a jump.
-static void track_io_continuity(UInt32 client, double sample, UInt32 frames) {
+// Count jumps in the sample times HAL requests for one client of one device. A client that
+// has not read for 0.5 s (IO stopped and restarted) starts fresh instead of counting a jump.
+static void track_io_continuity(const hal_device *dv, UInt32 client, double sample, UInt32 frames) {
 	double now = l8_host_seconds();
 	pthread_mutex_lock(&gIOTrackMutex);
 	io_track *tr = NULL, *oldest = &gIOTrack[0];
 	for (int i = 0; i < kIOTrackSlots; i++) {
-		if (gIOTrack[i].client == client) {
+		if (gIOTrack[i].device == dv->id && gIOTrack[i].client == client) {
 			tr = &gIOTrack[i];
 			break;
 		}
@@ -947,11 +1045,12 @@ static void track_io_continuity(UInt32 client, double sample, UInt32 frames) {
 			atomic_fetch_add_explicit(&gIOJumpFrames, (uint64_t)llround(fabs(jump)), memory_order_relaxed);
 			atomic_store_explicit(&gIOLastJump, (int64_t)llround(jump), memory_order_relaxed);
 			atomic_store_explicit(&gIOLastJumpT, now, memory_order_relaxed);
-			os_log(plog(), "client %u: HAL input time jumped %+.0f frames", client, jump);
+			os_log(plog(), "%{public}s client %u: HAL input time jumped %+.0f frames", dv->key, client, jump);
 		}
 	}
 	if (!tr) {
 		tr = oldest;
+		tr->device = dv->id;
 		tr->client = client;
 	}
 	tr->next_sample = sample + frames;
@@ -961,17 +1060,18 @@ static void track_io_continuity(UInt32 client, double sample, UInt32 frames) {
 
 static OSStatus L8_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 client,
                                  UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *ci, void *main, void *secondary) {
-	(void)client, (void)secondary;
-	if (d != gDriverRef || dev != kObjectID_Device || stream != kObjectID_Stream)
+	(void)secondary;
+	hal_device *dv = device_for(dev);
+	if (d != gDriverRef || !dv || stream != dv->stream)
 		return kAudioHardwareBadObjectError;
 	if (op != kAudioServerPlugInIOOperationReadInput || !main || !ci)
 		return 0;
 	double sample = ci->mInputTime.mSampleTime;
-	int64_t tl = atomic_load(&gIOAnchorTL) + (int64_t)llround(sample);
+	int64_t tl = atomic_load(&dv->anchor_tl) + (int64_t)llround(sample);
 	l8_ring_read_stats st = {0};
 	const l8_ring *ring = l8_device_ring(gDevice);
-	l8_ring_read(ring, tl, frames, main, &st);
-	atomic_fetch_add_explicit(&gIOCycles, 1, memory_order_relaxed);
+	l8_ring_read(ring, tl, frames, 0, dv->channels, main, &st);
+	atomic_fetch_add_explicit(&dv->io_cycles, 1, memory_order_relaxed);
 	atomic_fetch_add_explicit(&gFramesRead, st.frames_read, memory_order_relaxed);
 	if (st.frames_missing_future)
 		atomic_fetch_add_explicit(&gFramesMissingFuture, st.frames_missing_future, memory_order_relaxed);
@@ -983,12 +1083,12 @@ static OSStatus L8_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev
 	int64_t mm = atomic_load_explicit(&gIOMinMargin, memory_order_relaxed);
 	if (margin < mm)
 		atomic_store_explicit(&gIOMinMargin, margin, memory_order_relaxed);
-	track_io_continuity(client, sample, frames);
+	track_io_continuity(dv, client, sample, frames);
 	return 0;
 }
 
 static OSStatus L8_EndIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 c, UInt32 op, UInt32 n,
                                   const AudioServerPlugInIOCycleInfo *ci) {
 	(void)c, (void)op, (void)n, (void)ci;
-	return (d == gDriverRef && dev == kObjectID_Device) ? 0 : kAudioHardwareBadObjectError;
+	return (d == gDriverRef && device_for(dev)) ? 0 : kAudioHardwareBadObjectError;
 }

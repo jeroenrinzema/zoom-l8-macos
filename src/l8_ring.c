@@ -68,8 +68,8 @@ void l8_ring_write(l8_ring *r, const float *in, uint32_t frames) {
 	int64_t end = read_bounds(r).write_end;
 	for (uint32_t i = 0; i < frames; i++) {
 		size_t idx = (size_t)((end + i) & MASK) * L8_RING_CHANNELS;
-		ST(r->data[idx], in[i * L8_RING_CHANNELS]);
-		ST(r->data[idx + 1], in[i * L8_RING_CHANNELS + 1]);
+		for (uint32_t c = 0; c < L8_RING_CHANNELS; c++)
+			ST(r->data[idx + c], in[(size_t)i * L8_RING_CHANNELS + c]);
 	}
 	publish(r, end + frames);
 }
@@ -79,27 +79,31 @@ void l8_ring_write_slots(l8_ring *r, const int32_t *slots, uint32_t stride, uint
 	const float scale = 1.0f / 2147483648.0f;
 	for (uint32_t i = 0; i < frames; i++) {
 		size_t idx = (size_t)((end + i) & MASK) * L8_RING_CHANNELS;
-		ST(r->data[idx], (float)slots[(size_t)i * stride] * scale);
-		ST(r->data[idx + 1], (float)slots[(size_t)i * stride + 1] * scale);
+		const int32_t *s = slots + (size_t)i * stride;
+		for (uint32_t c = 0; c < L8_RING_CHANNELS; c++)
+			ST(r->data[idx + c], (float)s[c] * scale);
 	}
 	publish(r, end + frames);
 }
 
-void l8_ring_read(const l8_ring *r, int64_t tl, uint32_t frames, float *out, l8_ring_read_stats *st) {
+void l8_ring_read(const l8_ring *r, int64_t tl, uint32_t frames, uint32_t first, uint32_t channels, float *out,
+                  l8_ring_read_stats *st) {
 	bounds b = read_bounds(r);
 	int64_t oldest = b.write_end - (int64_t)L8_RING_FRAMES + L8_RING_GUARD;
 	for (uint32_t i = 0; i < frames; i++) {
 		int64_t p = tl + i;
+		float *o = out + (size_t)i * channels;
 		bool in_run = (p >= b.run_start && p < b.write_end) || (p >= b.prev_start && p < b.prev_end);
 		if (in_run && p >= oldest) {
-			size_t idx = (size_t)(p & MASK) * L8_RING_CHANNELS;
-			out[i * L8_RING_CHANNELS] = LD(((l8_ring *)r)->data[idx]);
-			out[i * L8_RING_CHANNELS + 1] = LD(((l8_ring *)r)->data[idx + 1]);
+			size_t idx = (size_t)(p & MASK) * L8_RING_CHANNELS + first;
+			for (uint32_t c = 0; c < channels; c++)
+				o[c] = LD(((l8_ring *)r)->data[idx + c]);
 			if (st)
 				st->frames_read++;
 			continue;
 		}
-		out[i * L8_RING_CHANNELS] = out[i * L8_RING_CHANNELS + 1] = 0;
+		for (uint32_t c = 0; c < channels; c++)
+			o[c] = 0;
 		if (!st)
 			continue;
 		if (p >= b.write_end)
@@ -114,5 +118,6 @@ void l8_ring_read(const l8_ring *r, int64_t tl, uint32_t frames, float *out, l8_
 	bounds a = read_bounds(r);
 	int64_t oldest_after = a.write_end - (int64_t)L8_RING_FRAMES;
 	for (uint32_t i = 0; i < frames && tl + i < oldest_after; i++)
-		out[i * L8_RING_CHANNELS] = out[i * L8_RING_CHANNELS + 1] = 0;
+		for (uint32_t c = 0; c < channels; c++)
+			out[(size_t)i * channels + c] = 0;
 }

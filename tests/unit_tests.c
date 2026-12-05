@@ -193,52 +193,112 @@ static void test_clock_batched(double ppm) {
 	CHECK(worst_lag < 48000 * 0.1, "clock %.0f frames behind data (latency)", worst_lag);
 }
 
+#define RC L8_RING_CHANNELS
+
 static void test_ring_basic(void) {
 	static l8_ring r;
+	static float in[RC * 1000], out[RC * 1000], wide[RC * 4200];
 	l8_ring_init(&r);
-	float in[2 * 1000], out[2 * 1000];
 	for (int i = 0; i < 1000; i++)
-		in[2 * i] = (float)i, in[2 * i + 1] = (float)-i;
+		for (int c = 0; c < RC; c++)
+			in[RC * i + c] = (float)(c % 2 ? -i : i) + 1000.0f * c;
 	l8_ring_begin_run(&r, 5000);
 	l8_ring_write(&r, in, 1000);
 	l8_ring_read_stats st = {0};
-	l8_ring_read(&r, 5000, 1000, out, &st);
+	l8_ring_read(&r, 5000, 1000, 0, RC, out, &st);
 	CHECK(!memcmp(in, out, sizeof in), "readback mismatch");
 	CHECK(st.frames_read == 1000, "frames_read %llu", (unsigned long long)st.frames_read);
 	// read spanning the end: 500 valid, 500 future
 	memset(&st, 0, sizeof st);
-	l8_ring_read(&r, 5500, 1000, out, &st);
+	l8_ring_read(&r, 5500, 1000, 0, RC, out, &st);
 	CHECK(st.frames_read == 500 && st.frames_missing_future == 500, "future split %llu/%llu",
 	      (unsigned long long)st.frames_read, (unsigned long long)st.frames_missing_future);
-	CHECK(out[2 * 499] == 999 && out[2 * 500] == 0, "boundary values");
+	CHECK(out[RC * 499] == 999 && out[RC * 499 + RC - 1] == -999 + 1000.0f * (RC - 1) && out[RC * 500] == 0 &&
+	          out[RC * 500 + RC - 1] == 0,
+	      "boundary values");
 	// gap then new run: previous run stays readable, gap is silence
 	l8_ring_begin_run(&r, 10000);
 	l8_ring_write(&r, in, 1000);
 	memset(&st, 0, sizeof st);
-	l8_ring_read(&r, 5900, 4200, (float[2 * 4200]){0}, &st);
+	l8_ring_read(&r, 5900, 4200, 0, RC, wide, &st);
 	CHECK(st.frames_read == 100 + 100 && st.frames_missing_gap == 4000, "gap stats read %llu gap %llu",
 	      (unsigned long long)st.frames_read, (unsigned long long)st.frames_missing_gap);
 	// overwritten data is reported as past, never returned
 	for (int k = 0; k < (int)(L8_RING_FRAMES / 1000) + 2; k++)
 		l8_ring_write(&r, in, 1000);
 	memset(&st, 0, sizeof st);
-	l8_ring_read(&r, 10000, 1000, out, &st);
+	l8_ring_read(&r, 10000, 1000, 0, RC, out, &st);
 	CHECK(st.frames_missing_past == 1000, "overwritten frames returned: past=%llu", (unsigned long long)st.frames_missing_past);
 	printf("ring basic: ok\n");
 }
 
-// Concurrent writer/reader: every frame carries its own timeline position. Any value the
-// reader sees must equal the position it asked for (no duplicated or shifted frames).
+// L-8 capture slot `k` of frame `f`, exactly representable after the ring's int32 -> float
+// conversion, so every read value identifies its frame and slot.
+static int32_t slot_value(int64_t f, int k) { return (int32_t)(((f % 4096) * 32 + k) << 14); }
+static float slot_float(int64_t f, int k) { return (float)slot_value(f, k) * (1.0f / 2147483648.0f); }
+
+// Channel-range reads: the Master device reads slots [0, 2), the Multitrack device [0, 12).
+// Each must get exactly those slots of the requested frames, in order, from the USB layout
+// (32 slots per frame, slots 12..31 not stored).
+static void test_ring_channel_range(void) {
+	enum { STRIDE = 32, N = 3000 };
+	static l8_ring r;
+	static int32_t slots[STRIDE * N];
+	static float out[RC * N];
+	l8_ring_init(&r);
+	for (int f = 0; f < N; f++)
+		for (int k = 0; k < STRIDE; k++)
+			slots[STRIDE * f + k] = k < RC ? slot_value(f, k) : INT32_MIN; // unused slots carry junk
+	l8_ring_begin_run(&r, 100);
+	l8_ring_write_slots(&r, slots, STRIDE, N);
+	static const struct {
+		uint32_t first, n;
+	} ranges[] = {{0, 2}, {0, RC}, {8, 4}, {RC - 1, 1}};
+	for (size_t q = 0; q < sizeof ranges / sizeof *ranges; q++) {
+		uint32_t first = ranges[q].first, n = ranges[q].n;
+		l8_ring_read_stats st = {0};
+		// data frames [50, 1050) of the run that starts at timeline position 100
+		int64_t tl = 50;
+		memset(out, 0xAB, sizeof out);
+		l8_ring_read(&r, 100 + tl, 1000, first, n, out, &st);
+		uint64_t bad = 0;
+		for (int i = 0; i < 1000; i++)
+			for (uint32_t c = 0; c < n; c++)
+				bad += out[(size_t)i * n + c] != slot_float(tl + i, (int)(first + c));
+		CHECK(bad == 0 && st.frames_read == 1000, "range [%u, %u): %llu wrong values, %llu read", first, first + n,
+		      (unsigned long long)bad, (unsigned long long)st.frames_read);
+		// spanning the end of the data: valid frames, then all channels zero, nothing beyond n written
+		memset(out, 0xAB, sizeof out);
+		memset(&st, 0, sizeof st);
+		l8_ring_read(&r, 100 + N - 10, 20, first, n, out, &st);
+		bad = 0;
+		for (int i = 0; i < 20; i++)
+			for (uint32_t c = 0; c < n; c++)
+				bad += out[(size_t)i * n + c] != (i < 10 ? slot_float(N - 10 + i, (int)(first + c)) : 0.0f);
+		uint8_t guard[sizeof(float)];
+		memset(guard, 0xAB, sizeof guard);
+		CHECK(bad == 0 && st.frames_read == 10 && st.frames_missing_future == 10 && !memcmp(&out[20 * n], guard, sizeof guard),
+		      "range [%u, %u) at the end: %llu wrong values, read %llu future %llu", first, first + n,
+		      (unsigned long long)bad, (unsigned long long)st.frames_read, (unsigned long long)st.frames_missing_future);
+	}
+	printf("ring channel range: ok\n");
+}
+
+// Concurrent writer/reader: every frame carries its own timeline position, and every channel
+// its index on top. Any value the reader sees must equal the position and channel it asked
+// for (no duplicated, shifted or torn frames).
+#define CH_STEP 1048576.0f // 2^20: position % 1e6 + c * 2^20 stays exact in a float
 static l8_ring cring;
 static _Atomic int stop_flag;
 static void *writer(void *arg) {
 	(void)arg;
-	float buf[2 * 37];
+	float buf[RC * 37];
 	int64_t pos = 1;
 	l8_ring_begin_run(&cring, pos);
 	while (!atomic_load(&stop_flag)) {
 		for (int i = 0; i < 37; i++)
-			buf[2 * i] = buf[2 * i + 1] = (float)((pos + i) % 1000000);
+			for (int c = 0; c < RC; c++)
+				buf[RC * i + c] = (float)((pos + i) % 1000000) + c * CH_STEP;
 		l8_ring_write(&cring, buf, 37);
 		pos += 37;
 		if (pos % 7400 == 0) { // periodic gaps
@@ -291,18 +351,22 @@ static void test_ring_concurrent(void) {
 	pthread_t th;
 	pthread_create(&th, NULL, writer, NULL);
 	uint64_t reads = 0, bad = 0, valid = 0;
-	float out[2 * 512];
+	float out[RC * 512];
 	for (int iter = 0; iter < 400000; iter++) {
+		// alternate the Master (slots 0..1) and Multitrack (slots 0..11) reads
+		uint32_t n = iter % 2 ? 2 : RC;
 		int64_t end = l8_ring_write_end(&cring);
 		int64_t tl = end - (int64_t)(urand() * (L8_RING_FRAMES + 4000)) + 1000; // includes future & overwritten
-		l8_ring_read(&cring, tl, 512, out, NULL);
+		l8_ring_read(&cring, tl, 512, 0, n, out, NULL);
 		for (int i = 0; i < 512; i++) {
-			float v = out[2 * i];
+			float v = out[n * i];
 			if (v == 0)
 				continue;
 			valid++;
-			if (v != (float)((tl + i) % 1000000) || out[2 * i + 1] != v)
-				bad++;
+			bool ok = v == (float)((tl + i) % 1000000);
+			for (uint32_t c = 1; c < n; c++)
+				ok &= out[n * i + c] == v + c * CH_STEP;
+			bad += !ok;
 		}
 		reads++;
 	}
@@ -326,6 +390,7 @@ int main(void) {
 	test_clock_batched(+50);
 	test_clock_batched(-50);
 	test_ring_basic();
+	test_ring_channel_range();
 	test_ring_concurrent();
 	test_clock_snapshot_concurrent();
 	printf(failures ? "UNIT TESTS FAILED (%d)\n" : "UNIT TESTS PASSED\n", failures);

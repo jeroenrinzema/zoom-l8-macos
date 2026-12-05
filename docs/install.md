@@ -1,17 +1,18 @@
 # Build, install, uninstall, rollback
 
 The driver is an AudioServerPlugIn: a bundle in `/Library/Audio/Plug-Ins/HAL` that Core Audio loads
-into its sandboxed driver host. It publishes one stereo input:
+into its sandboxed driver host. It publishes two inputs:
 
-| | |
-|---|---|
-| Name | `Zoom L-8 Master (zoom-l8-macos)` |
-| UID (what OBS saves) | `nl.jeroenrinzema.zoom-l8.master` |
-| Channels | 1 = Master L, 2 = Master R |
-| Format | 48 kHz, Float32 |
+| | Master | Multitrack |
+|---|---|---|
+| Name | `Zoom L-8 Master (zoom-l8-macos)` | `Zoom L-8 Multitrack (zoom-l8-macos)` |
+| UID (what OBS saves) | `nl.jeroenrinzema.zoom-l8.master` | `nl.jeroenrinzema.zoom-l8.multitrack` |
+| Channels | 1 = Master L, 2 = Master R | 1–2 Master L/R, 3–8 Ch 1–6, 9–10 Ch 7 L/R, 11–12 Ch 8 L/R |
+| Can be the default input | yes | no |
+| Format | 48 kHz, Float32 | 48 kHz, Float32 |
 
-The device exists for as long as the driver is loaded, whether or not the L-8 is connected.
-Without the L-8 it delivers silence, so a saved OBS source never loses its device.
+The devices exist for as long as the driver is loaded, whether or not the L-8 is connected.
+Without the L-8 they deliver silence, so a saved OBS source never loses its device.
 
 ## Requirements
 
@@ -78,7 +79,8 @@ L-8 at a time.
   which makes those resets fail harmlessly. If a reset does get through (for example in the short
   moment after the L-8 is plugged in), the driver recovers by itself after about 100 ms of silence.
 - **Still, don't use Zoom's L-8 device in OBS while this driver is installed.** Point sources at
-  "Zoom L-8 Master (zoom-l8-macos)".
+  "Zoom L-8 Master (zoom-l8-macos)". (OBS mixes a multichannel input down to stereo, so the Multitrack
+  device is for apps that record channels separately, such as a DAW.)
 - `build/l8ctl takeover off` disables takeover (persisted by Core Audio). Our driver then only
   streams when the interfaces are free.
 

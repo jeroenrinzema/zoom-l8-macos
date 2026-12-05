@@ -16,9 +16,35 @@ Zoom's official L-8 driver (1.1.2) is unusable with OBS on macOS:
 - **It holds the L-8 streaming interfaces exclusively at all times**, even when idle, so no other software
   can capture from the mixer while it is installed.
 
-This project replaces it with a small AudioServerPlugIn that publishes one stable stereo input, recovers
+This project replaces it with a small AudioServerPlugIn that publishes stable inputs, recovers
 the USB clock itself, and keeps the L-8 open while streaming so Zoom's resets fail harmlessly. Zoom's
 driver can stay installed. Full evidence: [docs/investigation.md](docs/investigation.md).
+
+## Devices
+
+The driver publishes two inputs, both 48 kHz. They exist whenever the driver is loaded, run on the
+same clock, and deliver silence while the L-8 is disconnected.
+
+| Device | UID | Channels |
+|---|---|---|
+| Zoom L-8 Master (zoom-l8-macos) | `nl.jeroenrinzema.zoom-l8.master` | 2: Master L/R |
+| Zoom L-8 Multitrack (zoom-l8-macos) | `nl.jeroenrinzema.zoom-l8.multitrack` | 12: Master L/R and each mixer channel |
+
+Multitrack channels:
+
+| Channel | Signal |
+|---|---|
+| 1, 2 | Master L, Master R |
+| 3–8 | Ch 1 – Ch 6 |
+| 9, 10 | Ch 7 L, Ch 7 R |
+| 11, 12 | Ch 8 L, Ch 8 R |
+
+The L-8 sends these signals in slots 0–11 of each USB frame. Slots 0–1 (Master) and 8–11 (Ch 7, Ch 8) were
+verified on hardware; the order of Ch 1 – Ch 6 (slots 2–7) is not verified yet.
+
+Master is the stereo device and the only one that can become the system's default input. In OBS, use
+Master: OBS mixes all channels of a multichannel input down to stereo, so a Multitrack source would sum
+every channel. Multitrack is meant for apps that record channels individually, such as a DAW.
 
 ## Working with AI coding agents
 

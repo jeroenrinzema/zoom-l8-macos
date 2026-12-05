@@ -1,8 +1,10 @@
 # AGENTS.md
 
 macOS driver for the Zoom LiveTrak L-8 (USB `1686:0525`): an AudioServerPlugIn, `build/ZoomL8.driver`,
-that `coreaudiod` loads from `/Library/Audio/Plug-Ins/HAL`. It publishes one stereo input,
-`Zoom L-8 Master (zoom-l8-macos)` (UID `nl.jeroenrinzema.zoom-l8.master`, Master L/R, 48 kHz Float32).
+that `coreaudiod` loads from `/Library/Audio/Plug-Ins/HAL`. It publishes two inputs (48 kHz Float32):
+`Zoom L-8 Master (zoom-l8-macos)` (UID `nl.jeroenrinzema.zoom-l8.master`, Master L/R; the default-capable
+stereo device) and `Zoom L-8 Multitrack (zoom-l8-macos)` (UID `nl.jeroenrinzema.zoom-l8.multitrack`, 12
+channels: Master L/R, Ch 1–6, Ch 7 L/R, Ch 8 L/R). Both read the same capture ring and clock.
 It exists because Zoom's driver 1.1.2 resets the L-8 whenever OBS starts, opens it or quits
 ([docs/investigation.md](docs/investigation.md)).
 

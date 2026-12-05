@@ -87,6 +87,7 @@ struct l8_device {
 
 const l8_clock *l8_device_clock(l8_device *d) { return &d->clock; }
 const l8_ring *l8_device_ring(l8_device *d) { return &d->ring; }
+_Static_assert(L8_SLOTS >= L8_RING_CHANNELS, "the ring stores capture slots 0..L8_RING_CHANNELS-1");
 
 static void set_status(l8_device *d, void (^fn)(l8_device_status *));
 

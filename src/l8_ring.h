@@ -15,7 +15,8 @@ extern "C" {
 #endif
 
 #define L8_RING_FRAMES (1u << 17) // 2.73 s at 48 kHz
-#define L8_RING_CHANNELS 2
+// L-8 capture slots 0..11: Master L/R, Ch 1..6, Ch 7 L/R, Ch 8 L/R.
+#define L8_RING_CHANNELS 12
 // Frames just behind the overwrite edge are treated as invalid so a slow reader never
 // races the writer.
 #define L8_RING_GUARD 8192
@@ -41,11 +42,15 @@ void l8_ring_init(l8_ring *r);
 void l8_ring_begin_run(l8_ring *r, int64_t start);
 // Writer: append frames to the current run. `interleaved` holds frames*L8_RING_CHANNELS floats.
 void l8_ring_write(l8_ring *r, const float *interleaved, uint32_t frames);
-// Writer: append frames converting from L-8 slots (int32, `stride` slots per frame, slots 0/1 used).
+// Writer: append frames converting from L-8 slots (int32, `stride` >= L8_RING_CHANNELS slots per
+// frame, slots 0..L8_RING_CHANNELS-1 used).
 void l8_ring_write_slots(l8_ring *r, const int32_t *slots, uint32_t stride, uint32_t frames);
 int64_t l8_ring_write_end(const l8_ring *r);
-// Reader: copy frames [tl, tl+frames) into out (interleaved float); invalid positions are zero.
-void l8_ring_read(const l8_ring *r, int64_t tl, uint32_t frames, float *out, l8_ring_read_stats *stats);
+// Reader: copy channels [first, first+channels) of frames [tl, tl+frames) into out
+// (frames*channels interleaved floats); invalid positions are zero.
+// Requires first + channels <= L8_RING_CHANNELS.
+void l8_ring_read(const l8_ring *r, int64_t tl, uint32_t frames, uint32_t first, uint32_t channels, float *out,
+                  l8_ring_read_stats *stats);
 
 #ifdef __cplusplus
 }
