@@ -43,6 +43,7 @@ through the mixer hardware. `build/l8verify` fits both tones every 10 ms and fai
 | 1-hour soak (3 IO clients, 98.5 B property calls, 17,691 device seizes) | 0 driver-caused gaps; 337,500 IO cycles with no backwards timestamp; clock stable (12 stalls skipped, 0 resyncs). It recorded 2 gaps of 80–90 ms: Zoom's driver resetting the L-8 when OBS was launched and killed (see investigation.md), each recovered automatically. That led to the device guard |
 | Device guard: 5 replays of Zoom's reset call sequence plus seize attacks, 30 s | PASS: all resets refused, 0 of 147 seizes succeeded, 0 gaps |
 | `tests/stress.sh quick` on the guard build | 8/8 PASS |
+| 3-hour soak on the guard build (60df695): 3 IO clients, 281 B property calls, 53,079 seize attempts, 6 Zoom-style resets | **PASS**: 10,800.000 s (518,400,000 frames), 0 gaps, 0 discontinuities, 0 phase steps, 0 missing frames, 1 USB session (0 losses, 0 USB errors), 1.01 M IO cycles with no backwards zero timestamp, 0 clock resyncs; all Zoom-style resets and seizes refused; 4.15 GB output (RF64 path exercised) |
 
 ### Bugs found by these tests and fixed
 
@@ -56,5 +57,5 @@ through the mixer hardware. `build/l8verify` fits both tones every 10 ms and fai
 
 - 20 OBS quit/relaunch cycles with Spotify, QuickTime and Splitwave closed, and the same with Spotify and Splitwave running.
 - QuickTime recording while OBS restarts, in both launch orders.
-- 3-hour OBS recording with drift measurement.
+- 3-hour OBS recording with drift measurement. (Driver level: tone frequency error 0.000 ppm against the L-8 clock over 3 h; the L-8 runs at +0.05 ppm against the Mac host clock, measured directly over 60 s; the driver's clock estimate stayed within ±11 ppm with no resyncs.)
 - Physical unplug/replug (needs someone at the mixer).
