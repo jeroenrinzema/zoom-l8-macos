@@ -6,6 +6,8 @@
 // By default QuickTime Player, Spotify and Splitwave are closed for every cycle.
 // --with-apps keeps the listed apps open and running for the whole run instead (they are
 // launched if needed and must still be running at every cycle).
+// --cycle-apps launches the listed apps at the same moment as OBS and quits them together
+// with OBS in every cycle (e.g. Spotify: its embedded Chromium also opens the L-8 at start).
 //
 // Each cycle: OBS is launched normally with the isolated L8Test profile/collection, the
 // saved "L-8 Master" source must reopen by itself (never reselected), a fresh local
@@ -35,6 +37,7 @@ const CYCLES = Number(args.cycles ?? 20);
 const RECORD_S = Number(args.record ?? 30);
 const LABEL = args.label ?? `run-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 const WITH_APPS = (args["with-apps"] ?? "").split(",").filter(Boolean);
+const CYCLE_APPS = (args["cycle-apps"] ?? "").split(",").filter(Boolean);
 const CHECK_APPS = ["QuickTime Player", "Spotify", "Splitwave"];
 export const OUT_DIR = path.join(REPO, "recordings/obs-results");
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -156,6 +159,7 @@ export async function quitObs() {
 
 function closeInterferingApps() {
   const closed = [];
+  // cycle apps must start closed too (they are launched together with OBS)
   for (const app of CHECK_APPS.filter((a) => !WITH_APPS.includes(a))) {
     if (running(app)) {
       sh("osascript", ["-e", `tell application "${app}" to quit`]);
@@ -191,6 +195,10 @@ async function cycle(n) {
   const r = { cycle: n, label: LABEL, started: new Date().toISOString(), manual_intervention: "none" };
   r.closed_apps = closeInterferingApps();
   if (r.closed_apps.length) await sleep(2000);
+  // cycle apps were quit at the end of the previous cycle; make sure they are gone
+  for (const app of CYCLE_APPS) {
+    for (const t0 = now(); running(app) && now() - t0 < 15000; ) await sleep(200);
+  }
   r.interfering_apps_running = CHECK_APPS.filter((a) => !WITH_APPS.includes(a)).filter(running);
   r.required_apps_missing = WITH_APPS.filter((a) => !running(a));
   const before = driverStatus();
@@ -198,6 +206,7 @@ async function cycle(n) {
 
   const tLaunch = now();
   const launchMs = Date.now();
+  for (const app of CYCLE_APPS) sh("open", ["-g", "-a", app]); // same moment as OBS
   sh("open", ["-a", OBS_APP, "--args", "--profile", "L8Test", "--collection", "L8Test", "--only-bundled-plugins",
     "--disable-updater", "--disable-missing-files-check"]);
   const obs = await Obs.connect(45000);
@@ -252,8 +261,14 @@ async function cycle(n) {
     Number(st1.frames_missing_future) + Number(st1.frames_missing_past) + Number(st1.frames_missing_gap) -
     (Number(st0.frames_missing_future) + Number(st0.frames_missing_past) + Number(st0.frames_missing_gap));
   r.driver_losses_during = Number(st1.losses) - Number(st0.losses);
+  r.driver_clock_resyncs_during = Number(st1.clock_resyncs) - Number(st0.clock_resyncs);
+  r.driver_clock = { err_ms: Number(st1.clock_err_ms), max_err_ms: Number(st1.clock_max_err_ms), lead_ms: Number(st1.clock_lead_ms) };
   obs.close();
   await sleep(500);
+  for (const app of CYCLE_APPS) {
+    r.cycle_apps_seen_running = (r.cycle_apps_seen_running ?? []).concat(running(app) ? [app] : []);
+    spawnSync("osascript", ["-e", `tell application "${app}" to quit`], { timeout: 10000 });
+  }
   r.ms_quit_to_exit = await quitObs();
   step(n, "OBS exited");
   r.obs_log = analyseLog(newestLog(launchMs));
@@ -292,10 +307,14 @@ async function cycle(n) {
   if (r.obs_log.other_devices_initialized?.length) problems.push("OBS initialised another audio device");
   if (r.interfering_apps_running.length) problems.push(`apps running: ${r.interfering_apps_running}`);
   if (r.required_apps_missing.length) problems.push(`apps not running: ${r.required_apps_missing}`);
+  for (const app of CYCLE_APPS)
+    if (!(r.cycle_apps_seen_running ?? []).includes(app)) problems.push(`${app} was not running during the cycle`);
   if (!r.verify?.pass) problems.push("recorded audio failed verification");
   if (Math.abs((r.verify?.duration_s ?? 0) - RECORD_S) > 1.5) problems.push(`recording duration ${r.verify?.duration_s}`);
   if (r.driver_frames_read_during < (RECORD_S - 1) * 48000) problems.push(`driver supplied only ${r.driver_frames_read_during} frames`);
   if (r.driver_missing_frames_during > 0) problems.push(`driver returned ${r.driver_missing_frames_during} missing frames`);
+  if (r.driver_clock_resyncs_during > 0) problems.push(`driver clock resynced ${r.driver_clock_resyncs_during}x during the recording`);
+  if (r.driver_losses_during > 0) problems.push(`driver lost USB ${r.driver_losses_during}x during the recording`);
   r.problems = problems;
   r.pass = problems.length === 0;
   if (!r.pass && r.obs_log.log) fs.copyFileSync(path.join(OBS_DIR, "logs", r.obs_log.log), path.join(OUT_DIR, `${LABEL}-cycle${n}-${r.obs_log.log}`));
@@ -365,6 +384,7 @@ for (let n = 1; n <= CYCLES; n++) {
   }
   r.driver_build = build;
   r.with_apps = WITH_APPS;
+  r.cycle_apps = CYCLE_APPS;
   fs.appendFileSync(RESULTS, JSON.stringify(r) + "\n");
   if (r.pass) passed++;
   log(`cycle ${n}: ${r.pass ? "PASS" : "FAIL"} first_audio=${r.ms_to_first_audio}ms quit=${r.ms_quit_to_exit}ms ` +

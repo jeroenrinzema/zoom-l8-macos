@@ -76,8 +76,8 @@ static void test_clock_tracks_device(double ppm) {
 		}
 	}
 	double est_ppm = (l8_clock_rate(&c) / 48000.0 - 1) * 1e6;
-	printf("clock %+.0f ppm device: estimate %+.3f ppm, worst clock lead over data %.1f frames, clamped %llu\n", ppm,
-	       est_ppm, worst_lead, (unsigned long long)c.skipped_late);
+	printf("clock %+.0f ppm device: estimate %+.3f ppm, worst clock lead over data %.1f frames, resyncs %llu\n", ppm,
+	       est_ppm, worst_lead, (unsigned long long)c.resyncs);
 	CHECK(fabs(est_ppm - ppm) < 1.0, "rate estimate off: %f vs %f ppm", est_ppm, ppm);
 	CHECK(worst_lead < SAFETY_FRAMES, "clock ran %.1f frames ahead of data (safety %f)", worst_lead, SAFETY_FRAMES);
 }
@@ -141,12 +141,56 @@ static void test_clock_restart(int burst_chunks, double late_offset_s) {
 			worst_lead_after_1s = lead;
 	}
 	double drift_ppm = (l8_clock_rate(&c) / rate_before - 1) * 1e6;
-	printf("restart burst=%d late=%.0f ms: rate change %+.2f ppm, worst clock lead after 1 s %.1f frames, early %llu, "
-	       "resyncs %llu\n",
-	       burst_chunks, late_offset_s * 1000, drift_ppm, worst_lead_after_1s, (unsigned long long)c.early,
-	       (unsigned long long)c.resyncs);
+	printf("restart burst=%d late=%.0f ms: rate change %+.2f ppm, worst clock lead after 1 s %.1f frames, resyncs %llu\n",
+	       burst_chunks, late_offset_s * 1000, drift_ppm, worst_lead_after_1s, (unsigned long long)c.resyncs);
 	CHECK(fabs(drift_ppm) < 2, "rate wound up by %.1f ppm after restart", drift_ppm);
 	CHECK(worst_lead_after_1s < SAFETY_FRAMES, "clock %.1f frames ahead of data after restart", worst_lead_after_1s);
+}
+
+// Completion handling as observed inside coreaudiod's driver helper: the USB completion
+// thread runs in batches (it wakes every 1-12 ms and timestamps every pending completion
+// with its wake time) and occasionally stalls for 50-300 ms. Over 30 simulated minutes the
+// clock must stay locked: never more than the safety offset ahead of the data, never far
+// behind it (latency), rate within a few ppm, and no persistent outlier state.
+static void test_clock_batched(double ppm) {
+	l8_clock c;
+	double rate = 48000.0 * (1 + ppm * 1e-6);
+	l8_clock_init(&c, 48000, 0);
+	double next_wake = 0.01, t_chunk = 0.01;
+	int64_t w = -1;
+	double worst_lead = -1e9, worst_lag = -1e9;
+	const double SIM_S = 30 * 60;
+	while (t_chunk < SIM_S) {
+		t_chunk += 32 / rate; // the next chunk completes (in hardware) at t_chunk
+		if (t_chunk > next_wake) {
+			// the thread wakes later than the chunk; stalls sometimes
+			double gap = 0.001 + 0.011 * urand();
+			if (urand() < 0.0005)
+				gap += 0.05 + 0.25 * urand();
+			next_wake = t_chunk + gap * urand();
+		}
+		double obs = next_wake > t_chunk ? next_wake : t_chunk;
+		if (w < 0)
+			w = l8_clock_begin_stream(&c, obs, 32, 0) + 32;
+		else {
+			w += 32;
+			l8_clock_update(&c, w, obs);
+		}
+		if (t_chunk > 60) { // after one minute of settling
+			// clock lead over the data (frames), evaluated at the real time of this chunk
+			double lead = l8_clock_tl_at(&c, t_chunk) - (double)w;
+			if (lead > worst_lead)
+				worst_lead = lead;
+			if (-lead > worst_lag)
+				worst_lag = -lead;
+		}
+	}
+	double est_ppm = (l8_clock_rate(&c) / 48000.0 - 1) * 1e6;
+	printf("batched %+.0f ppm: estimate %+.2f ppm, worst lead %.0f frames, worst lag %.0f frames\n", ppm, est_ppm,
+	       worst_lead, worst_lag);
+	CHECK(fabs(est_ppm - ppm) < 5, "rate estimate %.2f ppm, device %.0f ppm", est_ppm, ppm);
+	CHECK(worst_lead < SAFETY_FRAMES, "clock %.0f frames ahead of data", worst_lead);
+	CHECK(worst_lag < 48000 * 0.1, "clock %.0f frames behind data (latency)", worst_lag);
 }
 
 static void test_ring_basic(void) {
@@ -240,6 +284,9 @@ int main(void) {
 	test_clock_restart(40, 0);      // burst of 40 buffered chunks, then real time
 	test_clock_restart(0, 0.020);   // data consistently 20 ms later than the first completion implied
 	test_clock_restart(64, 0.050);  // both
+	test_clock_batched(0);
+	test_clock_batched(+50);
+	test_clock_batched(-50);
 	test_ring_basic();
 	test_ring_concurrent();
 	printf(failures ? "UNIT TESTS FAILED (%d)\n" : "UNIT TESTS PASSED\n", failures);

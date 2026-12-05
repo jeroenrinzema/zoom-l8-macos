@@ -475,9 +475,11 @@ static CFDictionaryRef copy_status(void) {
 	PUT_NUM("frames_captured", kCFNumberSInt64Type, (int64_t)s.frames_captured);
 	PUT_NUM("usb_in_errors", kCFNumberSInt64Type, (int64_t)s.usb_in_errors);
 	PUT_NUM("usb_out_errors", kCFNumberSInt64Type, (int64_t)s.usb_out_errors);
-	PUT_NUM("clock_skipped", kCFNumberSInt64Type, (int64_t)s.clock_skipped);
-	PUT_NUM("clock_early", kCFNumberSInt64Type, (int64_t)s.clock_early);
+	PUT_NUM("clock_windows", kCFNumberSInt64Type, (int64_t)s.clock_windows);
 	PUT_NUM("clock_resyncs", kCFNumberSInt64Type, (int64_t)s.clock_resyncs);
+	PUT_NUM("clock_err_ms", kCFNumberFloat64Type, s.clock_err_ms);
+	PUT_NUM("clock_max_err_ms", kCFNumberFloat64Type, s.clock_max_err_ms);
+	PUT_NUM("clock_lead_ms", kCFNumberFloat64Type, s.clock_lead_ms);
 	CFDictionarySetValue(dict, CFSTR("device_guard"), s.device_guard ? kCFBooleanTrue : kCFBooleanFalse);
 	PUT_NUM("guard_failures", kCFNumberSInt64Type, (int64_t)s.guard_failures);
 	PUT_NUM("last_error", kCFNumberSInt32Type, s.last_error);

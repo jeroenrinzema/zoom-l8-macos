@@ -2,7 +2,10 @@
 //
 // The timeline counts frames at the L-8's sample clock. A second-order delay-locked
 // loop (Adriaensen, "Using a DLL to filter time") tracks the mapping between timeline
-// frames and host time from noisy USB completion timestamps. When USB is gone the
+// frames and host time from USB completion timestamps. Those timestamps are only ever
+// late (scheduling, batching: inside coreaudiod's driver helper the completion thread
+// wakes every few ms and handles everything pending at once), so the loop is fed the
+// earliest completion of every 100 ms window, the cleanest estimate of real arrival time. When USB is gone the
 // timeline free-runs at the last estimated rate, so Core Audio's clock never stops or
 // jumps; when USB returns, the new stream is anchored onto the running timeline.
 //
@@ -28,12 +31,18 @@ typedef struct {
 	double bandwidth_hz;
 	uint64_t updates;
 	bool locked; // a USB stream is feeding the loop
-	double max_abs_err; // largest phase error seen since reset (seconds), diagnostics
-	uint32_t late_run;  // consecutive late outliers
+	// current observation window
+	uint32_t win_n;
+	double win_start_t;
+	double win_min_err; // earliest (smallest) lateness in the window, seconds
+	int64_t win_min_tl;
+	double win_min_t;
+	uint32_t big_run; // consecutive windows with an offset beyond the resync threshold
 	// diagnostics (atomic: read from other threads)
-	_Atomic uint64_t skipped_late;  // completions skipped as scheduling stalls
-	_Atomic uint64_t early;         // completions earlier than the loop allows (data ahead)
-	_Atomic uint64_t resyncs;       // phase re-anchors after a persistent offset
+	_Atomic uint64_t windows;      // loop updates
+	_Atomic uint64_t resyncs;      // phase re-anchors after a persistent large offset
+	_Atomic double last_err;       // phase error of the last window, seconds
+	_Atomic double max_abs_err;    // largest window phase error since the stream began, seconds
 } l8_clock;
 
 void l8_clock_init(l8_clock *c, double rate, double now_s);

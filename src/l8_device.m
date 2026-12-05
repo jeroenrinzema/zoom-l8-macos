@@ -506,9 +506,12 @@ void l8_device_get_status(l8_device *d, l8_device_status *out) {
 	out->takeover_enabled = atomic_load(&d->takeover);
 	out->frames_captured = (uint64_t)l8_ring_write_end(&d->ring);
 	out->clock_rate = l8_clock_rate(&d->clock);
-	out->clock_skipped = atomic_load_explicit(&d->clock.skipped_late, memory_order_relaxed);
-	out->clock_early = atomic_load_explicit(&d->clock.early, memory_order_relaxed);
+	out->clock_windows = atomic_load_explicit(&d->clock.windows, memory_order_relaxed);
 	out->clock_resyncs = atomic_load_explicit(&d->clock.resyncs, memory_order_relaxed);
+	out->clock_err_ms = atomic_load_explicit(&d->clock.last_err, memory_order_relaxed) * 1000;
+	out->clock_max_err_ms = atomic_load_explicit(&d->clock.max_abs_err, memory_order_relaxed) * 1000;
+	out->clock_lead_ms =
+	    (l8_clock_tl_at(&d->clock, l8_host_seconds()) - (double)l8_ring_write_end(&d->ring)) * 1000.0 / L8_SAMPLE_RATE;
 	out->tone_remaining_s = (double)atomic_load(&d->tone_frames_left) / L8_SAMPLE_RATE;
 	if (out->tone_remaining_s < 0)
 		out->tone_remaining_s = 0;

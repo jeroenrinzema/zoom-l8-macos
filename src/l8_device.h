@@ -30,9 +30,11 @@ typedef struct {
 	uint64_t open_failures;   // failed claim attempts
 	uint64_t frames_captured; // total capture frames
 	uint64_t usb_in_errors, usb_out_errors;
-	uint64_t clock_skipped;   // completions skipped by the clock as stalls
-	uint64_t clock_early;     // completions ahead of the clock (bursts)
-	uint64_t clock_resyncs;   // clock phase re-anchors after a persistent offset
+	uint64_t clock_windows;   // clock loop updates (one per 100 ms while streaming)
+	uint64_t clock_resyncs;   // clock phase re-anchors after a persistent large offset
+	double clock_err_ms;      // phase error of the last loop update
+	double clock_max_err_ms;  // largest phase error since the stream began
+	double clock_lead_ms;     // how far the clock is ahead of the newest data (must stay below the safety offset)
 	bool device_guard;        // the L-8 device is held open (blocks resets by other clients)
 	uint64_t guard_failures;  // attempts to hold the device that failed (retried every second)
 	int32_t last_error;       // IOReturn of the last failure
