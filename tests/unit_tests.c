@@ -248,6 +248,44 @@ static void *writer(void *arg) {
 	}
 	return NULL;
 }
+// The real-time IO thread reads the clock while the USB thread publishes updates: every
+// snapshot a reader gets must come from one publication (never torn), and publications
+// must never appear to go backwards.
+static l8_clock g_snap_clock;
+static _Atomic int g_snap_done;
+static void *snap_writer(void *arg) {
+	(void)arg;
+	for (int k = 1; k <= 2000000; k++)
+		l8_clock_test_publish(&g_snap_clock, k, 2.0 * k, 3.0 * k);
+	atomic_store(&g_snap_done, 1);
+	return NULL;
+}
+
+static void test_clock_snapshot_concurrent(void) {
+	l8_clock_init(&g_snap_clock, 48000, 0);
+	l8_clock_test_publish(&g_snap_clock, 0, 0, 0);
+	atomic_store(&g_snap_done, 0);
+	pthread_t th;
+	pthread_create(&th, NULL, snap_writer, NULL);
+	uint64_t reads = 0, torn = 0, backwards = 0;
+	double last = 0;
+	while (!atomic_load(&g_snap_done)) {
+		double v[3];
+		l8_clock_test_read(&g_snap_clock, v);
+		reads++;
+		if (v[1] != 2 * v[0] || v[2] != 3 * v[0])
+			torn++;
+		if (v[0] < last)
+			backwards++;
+		last = v[0];
+	}
+	pthread_join(th, NULL);
+	printf("clock snapshot concurrent: %llu reads, %llu torn, %llu backwards\n", (unsigned long long)reads,
+	       (unsigned long long)torn, (unsigned long long)backwards);
+	CHECK(torn == 0, "%llu torn clock snapshots", (unsigned long long)torn);
+	CHECK(backwards == 0, "%llu snapshots older than one already read", (unsigned long long)backwards);
+}
+
 static void test_ring_concurrent(void) {
 	l8_ring_init(&cring);
 	pthread_t th;
@@ -289,6 +327,7 @@ int main(void) {
 	test_clock_batched(-50);
 	test_ring_basic();
 	test_ring_concurrent();
+	test_clock_snapshot_concurrent();
 	printf(failures ? "UNIT TESTS FAILED (%d)\n" : "UNIT TESTS PASSED\n", failures);
 	return failures != 0;
 }

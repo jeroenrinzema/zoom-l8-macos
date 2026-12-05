@@ -15,6 +15,7 @@
 #define RECLAIM_POLL_US 2000
 #define SAME_DEVICE_RETRY_S 0.02  // a terminating device object is gone within a few ms
 #define TONE_MAX_S (6 * 3600.0)
+#define L8_STALL_S 0.050 // a gap between USB completions longer than this is logged as a stall
 
 static os_log_t dlog(void) {
 	static os_log_t log;
@@ -70,6 +71,8 @@ struct l8_device {
 
 	// capture state: written on the engine queue only
 	bool first_chunk;
+	double last_capture_t; // engine queue only: host seconds of the previous IN completion
+	double max_capture_gap; // engine queue only
 	l8_clock clock;
 	l8_ring ring;
 
@@ -85,9 +88,31 @@ struct l8_device {
 const l8_clock *l8_device_clock(l8_device *d) { return &d->clock; }
 const l8_ring *l8_device_ring(l8_device *d) { return &d->ring; }
 
+static void set_status(l8_device *d, void (^fn)(l8_device_status *));
+
 static void on_capture(void *ctx, const int32_t *slots, uint32_t frames, uint64_t host_time) {
 	l8_device *d = ((l8_session *)ctx)->d;
 	double t = l8_host_ticks_to_seconds(host_time);
+	if (!d->first_chunk) {
+		// Completions arrive every ~1.3 ms; a long gap means this process was not scheduled
+		// (the transfers queued at the controller kept recording meanwhile).
+		double gap = t - d->last_capture_t;
+		if (gap > d->max_capture_gap) {
+			d->max_capture_gap = gap;
+			set_status(d, ^(l8_device_status *s) {
+			  s->usb_max_gap_ms = gap * 1000;
+			});
+		}
+		if (gap > L8_STALL_S) {
+			os_log(dlog(), "USB completions stalled for %.0f ms", gap * 1000);
+			set_status(d, ^(l8_device_status *s) {
+			  s->usb_stalls++;
+			  s->usb_last_stall_ms = gap * 1000;
+			  s->usb_last_stall_s = t;
+			});
+		}
+	}
+	d->last_capture_t = t;
 	if (d->first_chunk) {
 		d->first_chunk = false;
 		int64_t start = l8_clock_begin_stream(&d->clock, t, frames, l8_ring_write_end(&d->ring));
@@ -262,7 +287,10 @@ static bool is_exclusive_error(int32_t err) {
 static bool try_start(l8_device *d, int32_t *err_out) {
 	if (d->engine)
 		return true;
-	l8_options opt = {.frames_per_xfer = 32, .in_flight = 64};
+	// 512 x 64 frames = 683 ms queued per direction. The host controller keeps filling (and
+	// draining) queued transfers by DMA even while this process is not scheduled, so a
+	// stall of the Core Audio driver helper shorter than that loses no L-8 audio.
+	l8_options opt = {.frames_per_xfer = 64, .in_flight = 512};
 	l8_session *sess = calloc(1, sizeof *sess);
 	sess->d = d;
 	sess->gen = d->gen + 1;

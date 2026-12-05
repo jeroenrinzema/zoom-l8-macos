@@ -262,6 +262,13 @@ async function cycle(n) {
     (Number(st0.frames_missing_future) + Number(st0.frames_missing_past) + Number(st0.frames_missing_gap));
   r.driver_losses_during = Number(st1.losses) - Number(st0.losses);
   r.driver_clock_resyncs_during = Number(st1.clock_resyncs) - Number(st0.clock_resyncs);
+  // HAL input-time jumps (skips/repeats) per client; absent on builds before the counters existed
+  if (st1.io_skips !== undefined) {
+    r.driver_io_skips_during = Number(st1.io_skips) - Number(st0.io_skips);
+    r.driver_io_repeats_during = Number(st1.io_repeats) - Number(st0.io_repeats);
+    r.driver_io_last_jump = { frames: Number(st1.io_last_jump_frames), age_s: Number(st1.io_last_jump_age_s) };
+    r.driver_io_min_margin_frames = Number(st1.io_min_margin_frames);
+  }
   r.driver_clock = { err_ms: Number(st1.clock_err_ms), max_err_ms: Number(st1.clock_max_err_ms), lead_ms: Number(st1.clock_lead_ms) };
   obs.close();
   await sleep(500);
@@ -313,6 +320,8 @@ async function cycle(n) {
   if (Math.abs((r.verify?.duration_s ?? 0) - RECORD_S) > 1.5) problems.push(`recording duration ${r.verify?.duration_s}`);
   if (r.driver_frames_read_during < (RECORD_S - 1) * 48000) problems.push(`driver supplied only ${r.driver_frames_read_during} frames`);
   if (r.driver_missing_frames_during > 0) problems.push(`driver returned ${r.driver_missing_frames_during} missing frames`);
+  if (r.driver_io_skips_during > 0 || r.driver_io_repeats_during > 0)
+    problems.push(`HAL input time jumped during the recording (${r.driver_io_skips_during} skips, ${r.driver_io_repeats_during} repeats, last ${r.driver_io_last_jump.frames} frames)`);
   if (r.driver_clock_resyncs_during > 0) problems.push(`driver clock resynced ${r.driver_clock_resyncs_during}x during the recording`);
   if (r.driver_losses_during > 0) problems.push(`driver lost USB ${r.driver_losses_during}x during the recording`);
   r.problems = problems;

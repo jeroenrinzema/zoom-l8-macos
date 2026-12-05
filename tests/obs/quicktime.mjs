@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { DEVICE_NAME, OBS_APP, Obs, REPO, driverStatus, ensureObsClosedIdle, installedBuild, log, quitObs, running, sh, sleep, verifyRecording } from "./cycles.mjs";
+import { L8CTL, OBS_APP, Obs, REPO, UID, driverStatus, ensureObsClosedIdle, installedBuild, log, quitObs, running, sh, sleep, verifyRecording } from "./cycles.mjs";
 
 const MODE = process.argv[2];
 const OUT = path.join(process.env.HOME, "Movies/zoom-l8-tests");
@@ -23,17 +23,16 @@ function osa(script, timeout = 30000) {
   return r.stdout.trim();
 }
 
-// Start a QuickTime audio recording from our device, lossless if a "Maximum" preset exists.
+// Start a QuickTime audio recording, lossless ("Maximum" preset). QuickTime's scripting on
+// macOS 26 exposes its recording devices without names, so the device is selected by making
+// ours the system default input for the duration of the test (restored afterwards).
 function qtStart() {
   return osa(`tell application "QuickTime Player"
   activate
   set doc to new audio recording
-  set current microphone of doc to (first audio recording device whose name is "${DEVICE_NAME}")
-  try
-    set current audio compression of doc to (first audio compression preset whose name contains "Maximum")
-  end try
+  set current audio compression of doc to audio compression preset "Maximum"
   start doc
-  return (name of current microphone of doc) & " / " & (name of current audio compression of doc)
+  return name of current audio compression of doc
 end tell`);
 }
 
@@ -69,6 +68,9 @@ async function obsLaunchAndRecord() {
 }
 
 const result = { mode: MODE, build: installedBuild(), started: new Date().toISOString(), steps: [] };
+const previousDefaultInput = sh(L8CTL, ["default-input"]).stdout.trim();
+if (sh(L8CTL, ["default-input", UID]).status !== 0) throw new Error("cannot make our device the default input");
+result.previous_default_input = previousDefaultInput;
 const step = (s) => { log(s); result.steps.push(`${new Date().toISOString()} ${s}`); };
 try {
   if (running("QuickTime Player")) qtQuit();
@@ -120,6 +122,7 @@ try {
   result.error = e.message;
   step(`ERROR ${e.message}`);
 }
+if (previousDefaultInput) sh(L8CTL, ["default-input", previousDefaultInput]);
 result.driver_status = driverStatus();
 fs.writeFileSync(RESULTS, JSON.stringify(result, null, 2));
 log(`${MODE}: ${result.pass ? "PASS" : "FAIL"} -> ${RESULTS}`);

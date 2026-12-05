@@ -8,6 +8,7 @@
 //   l8ctl handback               re-enumerate the L-8 so another driver (Zoom's) can claim it;
 //                                use after uninstalling or with takeover off
 //   l8ctl devices                list Core Audio input devices with UIDs
+//   l8ctl default-input [UID]    print the default input device UID, or set it by UID
 #import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
 #import <IOUSBHost/IOUSBHost.h>
@@ -71,6 +72,44 @@ static int handback(void) {
 	return 0;
 }
 
+static AudioObjectID device_for_uid(const char *uid_c) {
+	CFStringRef uid = CFStringCreateWithCString(NULL, uid_c, kCFStringEncodingUTF8);
+	AudioObjectID dev = kAudioObjectUnknown;
+	AudioValueTranslation tr = {&uid, sizeof uid, &dev, sizeof dev};
+	AudioObjectPropertyAddress a = {kAudioHardwarePropertyDeviceForUID, kAudioObjectPropertyScopeGlobal,
+	                                kAudioObjectPropertyElementMain};
+	UInt32 size = sizeof tr;
+	AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, &tr);
+	CFRelease(uid);
+	return dev;
+}
+
+static int default_input(const char *set_uid) {
+	AudioObjectPropertyAddress a = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal,
+	                                kAudioObjectPropertyElementMain};
+	if (set_uid) {
+		AudioObjectID dev = device_for_uid(set_uid);
+		if (dev == kAudioObjectUnknown) {
+			fprintf(stderr, "no device with UID %s\n", set_uid);
+			return 1;
+		}
+		return (int)AudioObjectSetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, sizeof dev, &dev);
+	}
+	AudioObjectID dev = kAudioObjectUnknown;
+	UInt32 size = sizeof dev;
+	if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &size, &dev))
+		return 1;
+	CFStringRef uid = NULL;
+	size = sizeof uid;
+	AudioObjectPropertyAddress ua = {kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal,
+	                                 kAudioObjectPropertyElementMain};
+	if (AudioObjectGetPropertyData(dev, &ua, 0, NULL, &size, &uid) || !uid)
+		return 1;
+	printf("%s\n", [(__bridge NSString *)uid UTF8String]);
+	CFRelease(uid);
+	return 0;
+}
+
 static int list_devices(void) {
 	AudioObjectPropertyAddress a = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
 	                                kAudioObjectPropertyElementMain};
@@ -112,6 +151,8 @@ int main(int argc, char **argv) {
 			return handback();
 		if (!strcmp(cmd, "devices"))
 			return list_devices();
+		if (!strcmp(cmd, "default-input"))
+			return default_input(argc > 2 ? argv[2] : NULL);
 		AudioObjectID dev = find_device();
 		if (dev == kAudioObjectUnknown) {
 			fprintf(stderr, "driver not loaded (no device with UID %s)\n", UID);

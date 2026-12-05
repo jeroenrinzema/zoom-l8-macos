@@ -140,3 +140,13 @@ void l8_clock_update(l8_clock *c, int64_t end_tl, double t) {
 }
 
 void l8_clock_end_stream(l8_clock *c) { c->locked = false; }
+
+#ifdef L8_TESTING
+void l8_clock_test_publish(l8_clock *c, double anchor_tl, double anchor_t, double period) {
+	write_snap(c, anchor_tl, anchor_t, period);
+}
+void l8_clock_test_read(const l8_clock *c, double out[3]) {
+	snap s = read_snap(c);
+	out[0] = s.anchor_tl, out[1] = s.anchor_t, out[2] = s.period;
+}
+#endif

@@ -30,6 +30,10 @@ typedef struct {
 	uint64_t open_failures;   // failed claim attempts
 	uint64_t frames_captured; // total capture frames
 	uint64_t usb_in_errors, usb_out_errors;
+	uint64_t usb_stalls;      // gaps of more than 50 ms between USB completions (process not scheduled)
+	double usb_last_stall_ms; // length of the last such gap
+	double usb_last_stall_s;  // host seconds at its end
+	double usb_max_gap_ms;    // longest gap between USB completions since load
 	uint64_t clock_windows;   // clock loop updates (one per 100 ms while streaming)
 	uint64_t clock_resyncs;   // clock phase re-anchors after a persistent large offset
 	double clock_err_ms;      // phase error of the last loop update

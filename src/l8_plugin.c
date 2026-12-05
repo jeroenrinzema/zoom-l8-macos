@@ -63,6 +63,21 @@ static int64_t gZTSIndex = -1;
 static uint64_t gZTSHost;
 // IO statistics
 static _Atomic uint64_t gFramesRead, gFramesMissingFuture, gFramesMissingPast, gFramesMissingGap, gIOCycles;
+// Continuity of the sample times HAL asks for, per client: HAL reads each client's input
+// contiguously unless it skips (IO overload) or the timeline confuses it. A jump here is
+// an audible glitch in that client's recording even when every frame we returned was valid.
+#define kIOTrackSlots 16
+typedef struct {
+	UInt32 client; // 0 = free
+	double next_sample;
+	double last_t;
+} io_track;
+static io_track gIOTrack[kIOTrackSlots]; // IO threads only
+static pthread_mutex_t gIOTrackMutex = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t gIOSkips, gIORepeats, gIOJumpFrames;
+static _Atomic int64_t gIOLastJump;   // frames, + = skipped ahead
+static _Atomic double gIOLastJumpT;   // host seconds
+static _Atomic int64_t gIOMinMargin = INT64_MAX; // smallest frames of data beyond a read's end
 
 static AudioStreamBasicDescription stream_format(void) {
 	AudioStreamBasicDescription f = {0};
@@ -475,6 +490,11 @@ static CFDictionaryRef copy_status(void) {
 	PUT_NUM("frames_captured", kCFNumberSInt64Type, (int64_t)s.frames_captured);
 	PUT_NUM("usb_in_errors", kCFNumberSInt64Type, (int64_t)s.usb_in_errors);
 	PUT_NUM("usb_out_errors", kCFNumberSInt64Type, (int64_t)s.usb_out_errors);
+	PUT_NUM("usb_stalls", kCFNumberSInt64Type, (int64_t)s.usb_stalls);
+	PUT_NUM("usb_last_stall_ms", kCFNumberFloat64Type, s.usb_last_stall_ms);
+	PUT_NUM("usb_last_stall_age_s", kCFNumberFloat64Type,
+	        s.usb_last_stall_s > 0 ? l8_host_seconds() - s.usb_last_stall_s : -1.0);
+	PUT_NUM("usb_max_gap_ms", kCFNumberFloat64Type, s.usb_max_gap_ms);
 	PUT_NUM("clock_windows", kCFNumberSInt64Type, (int64_t)s.clock_windows);
 	PUT_NUM("clock_resyncs", kCFNumberSInt64Type, (int64_t)s.clock_resyncs);
 	PUT_NUM("clock_err_ms", kCFNumberFloat64Type, s.clock_err_ms);
@@ -494,6 +514,14 @@ static CFDictionaryRef copy_status(void) {
 	PUT_NUM("frames_missing_future", kCFNumberSInt64Type, (int64_t)atomic_load(&gFramesMissingFuture));
 	PUT_NUM("frames_missing_past", kCFNumberSInt64Type, (int64_t)atomic_load(&gFramesMissingPast));
 	PUT_NUM("frames_missing_gap", kCFNumberSInt64Type, (int64_t)atomic_load(&gFramesMissingGap));
+	PUT_NUM("io_skips", kCFNumberSInt64Type, (int64_t)atomic_load(&gIOSkips));
+	PUT_NUM("io_repeats", kCFNumberSInt64Type, (int64_t)atomic_load(&gIORepeats));
+	PUT_NUM("io_jump_frames", kCFNumberSInt64Type, (int64_t)atomic_load(&gIOJumpFrames));
+	PUT_NUM("io_last_jump_frames", kCFNumberSInt64Type, (int64_t)atomic_load(&gIOLastJump));
+	double jt = atomic_load(&gIOLastJumpT);
+	PUT_NUM("io_last_jump_age_s", kCFNumberFloat64Type, jt > 0 ? l8_host_seconds() - jt : -1.0);
+	int64_t mm = atomic_load(&gIOMinMargin);
+	PUT_NUM("io_min_margin_frames", kCFNumberSInt64Type, mm == INT64_MAX ? (int64_t)-1 : mm);
 #undef PUT_NUM
 	return dict;
 }
@@ -861,7 +889,9 @@ static OSStatus L8_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID 
 	double now_tl = l8_clock_tl_at(clk, l8_host_seconds()) - (double)anchor;
 	int64_t k = now_tl > 0 ? (int64_t)floor(now_tl / kZeroTimeStampPeriod) : 0;
 	pthread_mutex_lock(&gZTSMutex);
-	if (k != gZTSIndex) {
+	if (k > gZTSIndex) {
+		// Only ever move forward: a clock correction that nudges "now" back across a period
+		// boundary must not hand out the previous period again (HAL would see time reverse).
 		// Each period boundary's host time is computed once and then reused, so repeated
 		// queries within a period return identical values.
 		uint64_t h = l8_host_seconds_to_ticks(l8_clock_t_at(clk, (double)anchor + (double)k * kZeroTimeStampPeriod));
@@ -896,6 +926,39 @@ static OSStatus L8_BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID 
 	return (d == gDriverRef && dev == kObjectID_Device) ? 0 : kAudioHardwareBadObjectError;
 }
 
+// Count jumps in the sample times HAL requests for one client. A client that has not read
+// for 0.5 s (IO stopped and restarted) starts fresh instead of counting a jump.
+static void track_io_continuity(UInt32 client, double sample, UInt32 frames) {
+	double now = l8_host_seconds();
+	pthread_mutex_lock(&gIOTrackMutex);
+	io_track *tr = NULL, *oldest = &gIOTrack[0];
+	for (int i = 0; i < kIOTrackSlots; i++) {
+		if (gIOTrack[i].client == client) {
+			tr = &gIOTrack[i];
+			break;
+		}
+		if (gIOTrack[i].last_t < oldest->last_t)
+			oldest = &gIOTrack[i];
+	}
+	if (tr && now - tr->last_t < 0.5) {
+		double jump = sample - tr->next_sample;
+		if (fabs(jump) >= 0.5) {
+			atomic_fetch_add_explicit(jump > 0 ? &gIOSkips : &gIORepeats, 1, memory_order_relaxed);
+			atomic_fetch_add_explicit(&gIOJumpFrames, (uint64_t)llround(fabs(jump)), memory_order_relaxed);
+			atomic_store_explicit(&gIOLastJump, (int64_t)llround(jump), memory_order_relaxed);
+			atomic_store_explicit(&gIOLastJumpT, now, memory_order_relaxed);
+			os_log(plog(), "client %u: HAL input time jumped %+.0f frames", client, jump);
+		}
+	}
+	if (!tr) {
+		tr = oldest;
+		tr->client = client;
+	}
+	tr->next_sample = sample + frames;
+	tr->last_t = now;
+	pthread_mutex_unlock(&gIOTrackMutex);
+}
+
 static OSStatus L8_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 client,
                                  UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *ci, void *main, void *secondary) {
 	(void)client, (void)secondary;
@@ -903,9 +966,11 @@ static OSStatus L8_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev
 		return kAudioHardwareBadObjectError;
 	if (op != kAudioServerPlugInIOOperationReadInput || !main || !ci)
 		return 0;
-	int64_t tl = atomic_load(&gIOAnchorTL) + (int64_t)llround(ci->mInputTime.mSampleTime);
+	double sample = ci->mInputTime.mSampleTime;
+	int64_t tl = atomic_load(&gIOAnchorTL) + (int64_t)llround(sample);
 	l8_ring_read_stats st = {0};
-	l8_ring_read(l8_device_ring(gDevice), tl, frames, main, &st);
+	const l8_ring *ring = l8_device_ring(gDevice);
+	l8_ring_read(ring, tl, frames, main, &st);
 	atomic_fetch_add_explicit(&gIOCycles, 1, memory_order_relaxed);
 	atomic_fetch_add_explicit(&gFramesRead, st.frames_read, memory_order_relaxed);
 	if (st.frames_missing_future)
@@ -914,6 +979,11 @@ static OSStatus L8_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev
 		atomic_fetch_add_explicit(&gFramesMissingPast, st.frames_missing_past, memory_order_relaxed);
 	if (st.frames_missing_gap)
 		atomic_fetch_add_explicit(&gFramesMissingGap, st.frames_missing_gap, memory_order_relaxed);
+	int64_t margin = l8_ring_write_end(ring) - (tl + (int64_t)frames);
+	int64_t mm = atomic_load_explicit(&gIOMinMargin, memory_order_relaxed);
+	if (margin < mm)
+		atomic_store_explicit(&gIOMinMargin, margin, memory_order_relaxed);
+	track_io_continuity(client, sample, frames);
 	return 0;
 }
 

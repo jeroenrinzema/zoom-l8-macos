@@ -63,6 +63,12 @@ void l8_clock_update(l8_clock *c, int64_t end_tl, double t);
 // The USB stream ended; keep free-running at the last rate.
 void l8_clock_end_stream(l8_clock *c);
 
+#ifdef L8_TESTING
+// Direct access to the published snapshot, for concurrency tests.
+void l8_clock_test_publish(l8_clock *c, double anchor_tl, double anchor_t, double period);
+void l8_clock_test_read(const l8_clock *c, double out[3]);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
