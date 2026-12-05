@@ -1,0 +1,342 @@
+#!/usr/bin/env node
+// OBS restart-cycle test for the zoom-l8-macos driver.
+//
+//   node tests/obs/cycles.mjs [--cycles 20] [--record 30] [--label NAME] [--with-apps Spotify,Splitwave]
+//
+// By default QuickTime Player, Spotify and Splitwave are closed for every cycle.
+// --with-apps keeps the listed apps open and running for the whole run instead (they are
+// launched if needed and must still be running at every cycle).
+//
+// Each cycle: OBS is launched normally with the isolated L8Test profile/collection, the
+// saved "L-8 Master" source must reopen by itself (never reselected), a fresh local
+// recording is made, OBS is quit normally and must exit, and the recorded audio is
+// verified with l8verify against the driver's diagnostic tones (997 Hz L, 1499 Hz R).
+// The driver's own counters must show it supplied the recorded audio.
+// Results: recordings/obs-results/<label>.jsonl (+ diagnostics of failed cycles).
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const OBS_DIR = path.join(os.homedir(), "Library/Application Support/obs-studio");
+const OBS_APP = "/Applications/OBS.app";
+const UID = "nl.jeroenrinzema.zoom-l8.master";
+const DEVICE_NAME = "Zoom L-8 Master (zoom-l8-macos)";
+const SOURCE = "L-8 Master";
+const L8CTL = path.join(REPO, "build/l8ctl");
+const VERIFY = path.join(REPO, "build/l8verify");
+
+const args = Object.fromEntries(
+  process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
+);
+const CYCLES = Number(args.cycles ?? 20);
+const RECORD_S = Number(args.record ?? 30);
+const LABEL = args.label ?? `run-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+const WITH_APPS = (args["with-apps"] ?? "").split(",").filter(Boolean);
+const CHECK_APPS = ["QuickTime Player", "Spotify", "Splitwave"];
+const OUT_DIR = path.join(REPO, "recordings/obs-results");
+fs.mkdirSync(OUT_DIR, { recursive: true });
+const RESULTS = path.join(OUT_DIR, `${LABEL}.jsonl`);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const now = () => Number(process.hrtime.bigint() / 1000000n);
+const log = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
+const step = (n, what) => args.verbose !== undefined && log(`  cycle ${n}: ${what}`);
+const sh = (cmd, a = []) => spawnSync(cmd, a, { encoding: "utf8" });
+
+function running(name) {
+  return sh("pgrep", ["-ix", name]).status === 0; // case-insensitive: Splitwave runs as "splitwave"
+}
+
+function driverStatus() {
+  const r = sh(L8CTL, ["status"]);
+  if (r.status !== 0) return { error: (r.stderr || r.stdout).trim() };
+  return Object.fromEntries(r.stdout.trim().split("\n").map((l) => l.split("=")));
+}
+
+// ---------------------------------------------------------------- obs-websocket
+function wsConfig() {
+  return JSON.parse(fs.readFileSync(path.join(OBS_DIR, "plugin_config/obs-websocket/config.json"), "utf8"));
+}
+
+class Obs {
+  constructor(ws) {
+    this.ws = ws;
+    this.pending = new Map();
+    this.id = 0;
+    this.listeners = [];
+  }
+  static async connect(timeoutMs = 30000) {
+    const cfg = wsConfig();
+    const deadline = now() + timeoutMs;
+    while (now() < deadline) {
+      try {
+        return await Obs.tryConnect(cfg);
+      } catch {
+        await sleep(200);
+      }
+    }
+    throw new Error("obs-websocket not reachable");
+  }
+  static tryConnect(cfg) {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${cfg.server_port}`);
+      const obs = new Obs(ws);
+      const b64 = (s) => createHash("sha256").update(s).digest("base64");
+      ws.onerror = () => reject(new Error("ws error"));
+      ws.onclose = () => obs.closed = true;
+      ws.onmessage = (ev) => {
+        const m = JSON.parse(ev.data);
+        if (m.op === 0) {
+          const d = { rpcVersion: 1, eventSubscriptions: 0x3ff | (1 << 16) }; // all + InputVolumeMeters
+          if (m.d.authentication) {
+            const { challenge, salt } = m.d.authentication;
+            d.authentication = b64(b64(cfg.server_password + salt) + challenge);
+          }
+          ws.send(JSON.stringify({ op: 1, d }));
+        } else if (m.op === 2) resolve(obs);
+        else if (m.op === 7) {
+          const p = obs.pending.get(m.d.requestId);
+          obs.pending.delete(m.d.requestId);
+          p?.(m.d);
+        } else if (m.op === 5) for (const l of obs.listeners) l(m.d);
+      };
+    });
+  }
+  call(requestType, requestData = {}) {
+    const requestId = String(++this.id);
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`${requestType} timed out`)), 15000);
+      this.pending.set(requestId, (d) => {
+        clearTimeout(t);
+        if (!d.requestStatus.result) reject(new Error(`${requestType}: ${d.requestStatus.code} ${d.requestStatus.comment ?? ""}`));
+        else resolve(d.responseData ?? {});
+      });
+      this.ws.send(JSON.stringify({ op: 6, d: { requestType, requestId, requestData } }));
+    });
+  }
+  on(fn) {
+    this.listeners.push(fn);
+  }
+  close() {
+    try { this.ws.close(); } catch {}
+  }
+}
+
+// ---------------------------------------------------------------- OBS process control
+async function ensureObsClosedIdle() {
+  if (!running("OBS")) return;
+  // Only take over an idle OBS: no recording, stream, virtual cam or other active output.
+  const obs = await Obs.connect(5000);
+  const { outputs } = await obs.call("GetOutputList");
+  const active = outputs.filter((o) => o.outputActive);
+  obs.close();
+  if (active.length) throw new Error(`OBS is running with active outputs (${active.map((o) => o.outputName).join(", ")}); not touching it`);
+  await quitObs();
+}
+
+function screenshot(name) {
+  const file = path.join(OUT_DIR, `${LABEL}-${name}.png`);
+  sh("screencapture", ["-x", file]);
+  return file;
+}
+
+async function quitObs() {
+  // A modal dialog (e.g. a privacy prompt) would block AppleScript; never wait on it.
+  spawnSync("osascript", ["-e", 'tell application "OBS" to quit'], { timeout: 10000 });
+  const t0 = now();
+  while (running("OBS")) {
+    if (now() - t0 > 30000) throw new Error(`OBS did not exit within 30 s after quit (screen: ${screenshot("quit-timeout")})`);
+    await sleep(100);
+  }
+  return now() - t0;
+}
+
+function closeInterferingApps() {
+  const closed = [];
+  for (const app of CHECK_APPS.filter((a) => !WITH_APPS.includes(a))) {
+    if (running(app)) {
+      sh("osascript", ["-e", `tell application "${app}" to quit`]);
+      closed.push(app);
+    }
+  }
+  return closed;
+}
+
+function newestLog(after) {
+  const dir = path.join(OBS_DIR, "logs");
+  const files = fs.readdirSync(dir).map((f) => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs })).filter((x) => x.t >= after - 2000);
+  files.sort((a, b) => b.t - a.t);
+  return files[0] ? path.join(dir, files[0].f) : null;
+}
+
+function analyseLog(file) {
+  if (!file) return { log: null };
+  const text = fs.readFileSync(file, "utf8");
+  const lines = text.split("\n");
+  const coreaudio = lines.filter((l) => /coreaudio/i.test(l));
+  return {
+    log: path.basename(file),
+    device_initialized: coreaudio.some((l) => l.includes(`Device '${DEVICE_NAME}'`) && l.includes("initialized")),
+    other_devices_initialized: coreaudio.filter((l) => /Device '.*' \[.*\] initialized/.test(l) && !l.includes(DEVICE_NAME)),
+    coreaudio_errors: coreaudio.filter((l) => /fail|error|disconnect|waiting/i.test(l)).slice(0, 20),
+    sources_loaded: lines.filter((l) => /- source: '/.test(l)).map((l) => l.replace(/^\S+\s+/, "").trim()),
+  };
+}
+
+// ---------------------------------------------------------------- one cycle
+async function cycle(n) {
+  const r = { cycle: n, label: LABEL, started: new Date().toISOString(), manual_intervention: "none" };
+  r.closed_apps = closeInterferingApps();
+  if (r.closed_apps.length) await sleep(2000);
+  r.interfering_apps_running = CHECK_APPS.filter((a) => !WITH_APPS.includes(a)).filter(running);
+  r.required_apps_missing = WITH_APPS.filter((a) => !running(a));
+  const before = driverStatus();
+  r.driver_before = { usb_streaming: before.usb_streaming, sessions: before.sessions, losses: before.losses };
+
+  const tLaunch = now();
+  const launchMs = Date.now();
+  sh("open", ["-a", OBS_APP, "--args", "--profile", "L8Test", "--collection", "L8Test", "--only-bundled-plugins",
+    "--disable-updater", "--disable-missing-files-check"]);
+  const obs = await Obs.connect(45000);
+  step(n, "connected");
+  r.ms_to_websocket = now() - tLaunch;
+  // obs-websocket answers 207 "not ready" until OBS has loaded the profile and collection
+  for (const t0 = now(); ; await sleep(100)) {
+    try {
+      await obs.call("GetInputList");
+      break;
+    } catch (e) {
+      if (!/207/.test(e.message) || now() - t0 > 30000) throw e;
+    }
+  }
+  r.ms_to_ready = now() - tLaunch;
+  step(n, "ready");
+
+  // first audio: first meter peak above -40 dBFS on the source
+  let firstAudio = null;
+  obs.on((ev) => {
+    if (firstAudio === null && ev.eventType === "InputVolumeMeters") {
+      const m = ev.eventData.inputs.find((i) => i.inputName === SOURCE);
+      if (m && m.inputLevelsMul.some((ch) => ch[1] > 0.01)) firstAudio = now() - tLaunch;
+    }
+  });
+  const { inputs } = await obs.call("GetInputList");
+  r.inputs = inputs.map((i) => `${i.inputName} (${i.inputKind})`);
+  const settings = await obs.call("GetInputSettings", { inputName: SOURCE });
+  r.source_device_id = settings.inputSettings.device_id;
+  const prof = await obs.call("GetProfileList");
+  const coll = await obs.call("GetSceneCollectionList");
+  r.profile = prof.currentProfileName;
+  r.collection = coll.currentSceneCollectionName;
+  step(n, "source/profile checked; waiting for audio");
+  const deadline = now() + 20000;
+  while (firstAudio === null && now() < deadline) await sleep(50);
+  r.ms_to_first_audio = firstAudio;
+  step(n, "first audio check done");
+
+  const st0 = driverStatus();
+  await obs.call("StartRecord");
+  step(n, "recording");
+  const tRec = now();
+  await sleep(RECORD_S * 1000);
+  const stop = await obs.call("StopRecord");
+  r.record_wall_s = (now() - tRec) / 1000;
+  r.recording = stop.outputPath;
+  step(n, "recording stopped");
+  const st1 = driverStatus();
+  r.driver_frames_read_during = Number(st1.frames_read) - Number(st0.frames_read);
+  r.driver_missing_frames_during =
+    Number(st1.frames_missing_future) + Number(st1.frames_missing_past) + Number(st1.frames_missing_gap) -
+    (Number(st0.frames_missing_future) + Number(st0.frames_missing_past) + Number(st0.frames_missing_gap));
+  r.driver_losses_during = Number(st1.losses) - Number(st0.losses);
+  obs.close();
+  await sleep(500);
+  r.ms_quit_to_exit = await quitObs();
+  step(n, "OBS exited");
+  r.obs_log = analyseLog(newestLog(launchMs));
+  step(n, "log analysed");
+
+  // verify the recorded audio
+  const wav = r.recording.replace(/\.\w+$/, ".wav");
+  const ff = sh("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-i", r.recording, "-map", "0:a:0", "-c:a", "pcm_s32le", wav]);
+  if (ff.status !== 0) {
+    r.verify = { error: ff.stderr.trim() };
+  } else {
+    const v = sh(VERIFY, [wav, "--tone", "0:997", "--tone", "1:1499", "--min-dbfs", "-60"]);
+    const out = v.stdout;
+    const num = (re) => (out.match(re) || [])[1];
+    r.verify = {
+      pass: v.status === 0,
+      duration_s: Number(num(/duration_s=([\d.]+)/)),
+      first_tone_s: Number(num(/first_tone_s=([\d.]+)/)),
+      discontinuities: (out.match(/discontinuities=(\d+)/g) || []).map((s) => Number(s.split("=")[1])),
+      gaps: (out.match(/gaps=(\d+)/g) || []).map((s) => Number(s.split("=")[1])),
+      freq_error_ppm: (out.match(/freq_error_ppm=([+-][\d.]+)/g) || []).map((s) => Number(s.split("=")[1])),
+      levels: (out.match(/median_amp=(-?[\d.]+)/g) || []).map((s) => Number(s.split("=")[1])),
+      failures: out.split("\n").filter((l) => l.startsWith("FAIL")),
+    };
+    if (r.verify.pass) fs.unlinkSync(wav);
+    else fs.writeFileSync(wav.replace(/\.wav$/, ".verify.txt"), out);
+  }
+
+  // pass criteria
+  const problems = [];
+  if (r.source_device_id !== UID) problems.push(`source device_id is ${r.source_device_id}`);
+  if (r.profile !== "L8Test" || r.collection !== "L8Test") problems.push("wrong profile/collection");
+  if (r.inputs.length !== 1) problems.push(`unexpected inputs: ${r.inputs.join(", ")}`);
+  if (r.ms_to_first_audio === null) problems.push("no audio on the source meter within 20 s");
+  if (!r.obs_log.device_initialized) problems.push("OBS log does not show our device initialised");
+  if (r.obs_log.other_devices_initialized?.length) problems.push("OBS initialised another audio device");
+  if (r.interfering_apps_running.length) problems.push(`apps running: ${r.interfering_apps_running}`);
+  if (r.required_apps_missing.length) problems.push(`apps not running: ${r.required_apps_missing}`);
+  if (!r.verify?.pass) problems.push("recorded audio failed verification");
+  if (Math.abs((r.verify?.duration_s ?? 0) - RECORD_S) > 1.5) problems.push(`recording duration ${r.verify?.duration_s}`);
+  if (r.driver_frames_read_during < (RECORD_S - 1) * 48000) problems.push(`driver supplied only ${r.driver_frames_read_during} frames`);
+  if (r.driver_missing_frames_during > 0) problems.push(`driver returned ${r.driver_missing_frames_during} missing frames`);
+  r.problems = problems;
+  r.pass = problems.length === 0;
+  if (!r.pass && r.obs_log.log) fs.copyFileSync(path.join(OBS_DIR, "logs", r.obs_log.log), path.join(OUT_DIR, `${LABEL}-cycle${n}-${r.obs_log.log}`));
+  return r;
+}
+
+// ---------------------------------------------------------------- main
+const build = (() => {
+  try {
+    return execFileSync("defaults", ["read", "/Library/Audio/Plug-Ins/HAL/ZoomL8.driver/Contents/Info", "CFBundleShortVersionString"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return "not installed";
+  }
+})();
+log(`driver build ${build}; ${CYCLES} cycles of ${RECORD_S} s; results ${RESULTS}`);
+await ensureObsClosedIdle();
+for (const app of WITH_APPS) {
+  if (!running(app)) {
+    sh("open", ["-g", "-a", app]); // launch in the background, without playing anything
+    const t0 = now();
+    while (!running(app) && now() - t0 < 30000) await sleep(200);
+  }
+  log(`${app} running: ${running(app)}`);
+}
+if (WITH_APPS.length) await sleep(5000); // let them finish starting (device enumeration etc.)
+let passed = 0;
+for (let n = 1; n <= CYCLES; n++) {
+  let r;
+  try {
+    r = await cycle(n);
+  } catch (e) {
+    r = { cycle: n, label: LABEL, pass: false, problems: [`exception: ${e.message}`], screen: screenshot(`cycle${n}-exception`) };
+    try { await quitObs(); } catch {}
+  }
+  r.driver_build = build;
+  r.with_apps = WITH_APPS;
+  fs.appendFileSync(RESULTS, JSON.stringify(r) + "\n");
+  if (r.pass) passed++;
+  log(`cycle ${n}: ${r.pass ? "PASS" : "FAIL"} first_audio=${r.ms_to_first_audio}ms quit=${r.ms_quit_to_exit}ms ` +
+    `dur=${r.verify?.duration_s}s ${r.problems?.join("; ") ?? ""}`);
+  await sleep(2000);
+}
+log(`${passed}/${CYCLES} cycles passed (build ${build})`);
+process.exit(passed === CYCLES ? 0 : 1);

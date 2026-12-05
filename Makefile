@@ -9,7 +9,7 @@ FRAMEWORKS := -framework Foundation -framework IOKit -framework IOUSBHost
 .PHONY: all tools clean
 all: tools
 
-tools: $(BUILD)/l8probe $(BUILD)/l8rec $(BUILD)/l8verify
+tools: $(BUILD)/l8probe $(BUILD)/l8rec $(BUILD)/l8verify $(BUILD)/l8ctl $(BUILD)/halhost
 
 $(BUILD):
 	mkdir -p $@
@@ -57,3 +57,6 @@ $(DRIVER)/Contents/MacOS/ZoomL8: $(DRIVER_SRC) $(DRIVER_HDR) driver/Info.plist |
 
 $(BUILD)/halhost: tests/halhost.m src/wav_writer.c src/wav_writer.h | $(BUILD)
 	$(CC) $(OBJCFLAGS) -o $@ tests/halhost.m src/wav_writer.c -framework CoreAudio $(FRAMEWORKS)
+
+$(BUILD)/l8ctl: tools/l8ctl.m | $(BUILD)
+	$(CC) $(OBJCFLAGS) -o $@ $< -framework CoreAudio $(FRAMEWORKS)

@@ -1,0 +1,98 @@
+# Build, install, uninstall, rollback
+
+The driver is an AudioServerPlugIn: a bundle in `/Library/Audio/Plug-Ins/HAL` that Core Audio loads
+into its sandboxed driver host. It publishes one stereo input:
+
+| | |
+|---|---|
+| Name | `Zoom L-8 Master (zoom-l8-macos)` |
+| UID (what OBS saves) | `nl.jeroenrinzema.zoom-l8.master` |
+| Channels | 1 = Master L, 2 = Master R |
+| Format | 48 kHz, Float32 |
+
+The device exists for as long as the driver is loaded, whether or not the L-8 is connected.
+Without the L-8 it delivers silence, so a saved OBS source never loses its device.
+
+## Requirements
+
+- macOS 13 or later, Apple Silicon or Intel (universal binary).
+- Xcode command line tools (`clang`, `codesign`).
+- The L-8 set to 48 kHz (System → Sample Rate). At any other rate the driver refuses to stream
+  and delivers silence rather than wrong-speed audio.
+
+## Build
+
+```sh
+make tools driver        # build/ZoomL8.driver plus the CLI tools
+make test                # unit tests (ASan/UBSan) and the verifier self-test
+```
+
+## Install / update (administrator)
+
+```sh
+sudo scripts/install.sh
+build/l8ctl wait-streaming   # exits 0 once the driver streams from the L-8
+```
+
+`install.sh` copies the bundle, keeps the previously installed version in
+`/Library/Audio/Plug-Ins/HAL-zoom-l8-backup` for rollback, and restarts `coreaudiod`. The restart
+interrupts all audio on the Mac for about a second; don't run it during an event.
+
+## Uninstall (administrator)
+
+```sh
+sudo scripts/uninstall.sh
+build/l8ctl handback          # no admin needed: re-enumerates the L-8 so Zoom's driver can claim it
+```
+
+## Rollback to the previously installed version (administrator)
+
+```sh
+sudo scripts/rollback.sh
+```
+
+## Coexistence with Zoom's driver
+
+Zoom's driver can stay installed; its files are never touched. Only one driver can stream from the
+L-8 at a time.
+
+- **Takeover is on by default:** if Zoom's driver holds the L-8 streaming interfaces when ours
+  loads, ours re-enumerates the L-8 once and claims the interfaces as they reappear. That happens
+  at most once per 10 s. Zoom's "ZOOM L-8 Driver" device then delivers no audio.
+- **Do not use Zoom's L-8 device in OBS while this driver is installed.** Zoom's driver resets the
+  whole L-8 whenever OBS (or zoom.us) opens its device (see [investigation.md](investigation.md)),
+  and that interrupts our stream too: about 100 ms of silence each time, with automatic recovery.
+- `build/l8ctl takeover off` disables takeover (persisted by Core Audio). Our driver then only
+  streams when the interfaces are free.
+
+## Diagnostics
+
+```sh
+build/l8ctl status            # USB state, sessions/losses/takeovers, clock, IO counters
+build/l8ctl tone 60           # 997 Hz on USB return 1 and 1499 Hz on USB return 2 for 60 s (max 6 h, 0 = off)
+log stream --predicate 'subsystem == "nl.jeroenrinzema.zoom-l8"'
+```
+
+The tone is a diagnostic. It is audible on the L-8 Master whenever the USB channel is up, and it
+switches itself off after the requested time.
+
+## Signing and entitlements
+
+| Use | Signing | Entitlements | Status |
+|---|---|---|---|
+| Local build on your own Mac | ad hoc (`codesign -s -`, the default `SIGN_ID`) | none | Builds and loads in the test host; **loading by coreaudiod is not yet verified** (install pending) |
+| Local build, development identity | `make driver SIGN_ID="Apple Development: …"` | none | Not yet tested |
+| Distribution to other Macs | Developer ID Application, hardened runtime, secure timestamp, notarized `.pkg` | none | Not done yet |
+
+- **No Apple-granted entitlements are needed.** That is the main reason this project uses an
+  AudioServerPlugIn rather than a DriverKit extension: DriverKit needs USB-transport and
+  audio-family entitlements that Apple must grant for distribution.
+- **Sandbox access to USB:** the driver host is sandboxed. The plug-in declares the IOKit user
+  clients it opens in `Info.plist` under `AudioServerPlugIn_IOKitUserClients`:
+  - `AppleUSBHostFrameworkInterfaceClient` and `AppleUSBHostFrameworkDeviceClient` (IOUSBHost.framework; the names were observed in the I/O Registry on this Mac);
+  - plus the IOUSBLib class names Zoom's plug-in uses.
+- **Signing identities on the development Mac:**
+  - "Apple Development: Jeroen Rinzema" (team 97JW6XK5WV, CloudProud B.V.)
+  - "Developer ID Application: CloudProud B.V."
+
+  Which identity signs public releases is still open.
