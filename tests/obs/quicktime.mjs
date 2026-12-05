@@ -8,9 +8,10 @@
 //                                           saves and quits twice; OBS's recording must have
 //                                           no gap and every QuickTime file must carry audio.
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { L8CTL, OBS_APP, Obs, REPO, UID, driverStatus, ensureObsClosedIdle, installedBuild, log, quitObs, running, sh, sleep, verifyRecording } from "./cycles.mjs";
+import { OBS_APP, Obs, REPO, UID, driverStatus, ensureObsClosedIdle, installedBuild, log, quitObs, running, sh, sleep, verifyRecording } from "./cycles.mjs";
 
 const MODE = process.argv[2];
 const OUT = path.join(process.env.HOME, "Movies/zoom-l8-tests");
@@ -23,16 +24,70 @@ function osa(script, timeout = 30000) {
   return r.stdout.trim();
 }
 
-// Start a QuickTime audio recording, lossless ("Maximum" preset). QuickTime's scripting on
-// macOS 26 exposes its recording devices without names, so the device is selected by making
-// ours the system default input for the duration of the test (restored afterwards).
+// QuickTime records from the capture device saved in its preferences, not from the system
+// default input, and its scripting on macOS 26 can neither select a device (devices have no
+// name or id) nor set the compression preset. So the test points QuickTime's saved device
+// selection at our Master device while QuickTime is closed, and restores the user's
+// selection afterwards (backup in recordings/obs-state, which is not committed: the value
+// can contain a device serial number).
+const QT_DOMAIN = "com.apple.QuickTimePlayerX";
+const QT_SELECTION_KEY = "MGCaptureDeviceSelection MGDeviceRecordingDocument";
+const QT_BACKUP = path.join(REPO, "recordings/obs-state/quicktime-capture-selection.plist");
+
+function qtPrefs() {
+  const r = sh("defaults", ["export", QT_DOMAIN, "-"]);
+  if (r.status !== 0) throw new Error(`cannot read QuickTime preferences: ${r.stderr.trim()}`);
+  return r.stdout;
+}
+
+function qtImport(plist) {
+  const tmp = path.join(os.tmpdir(), `qt-prefs-${process.pid}.plist`);
+  fs.writeFileSync(tmp, plist);
+  const r = sh("defaults", ["import", QT_DOMAIN, tmp]);
+  fs.unlinkSync(tmp);
+  if (r.status !== 0) throw new Error(`cannot write QuickTime preferences: ${r.stderr.trim()}`);
+}
+
+// Returns the user's current selection (XML of the value, or null if none was saved).
+function qtSelectDevice(uid) {
+  const prefs = qtPrefs();
+  const cur = spawnSync("plutil", ["-extract", QT_SELECTION_KEY, "xml1", "-o", "-", "-"], { input: prefs, encoding: "utf8" });
+  const previous = cur.status === 0 ? cur.stdout : null;
+  if (previous && !fs.existsSync(QT_BACKUP)) {
+    fs.mkdirSync(path.dirname(QT_BACKUP), { recursive: true });
+    fs.writeFileSync(QT_BACKUP, previous);
+  }
+  const value = `<array><dict><key>MGCaptureDeviceSelectionUniqueID</key><string>${uid}</string></dict></array>`;
+  const set = spawnSync("plutil", ["-replace", QT_SELECTION_KEY, "-xml", value, "-o", "-", "-"], { input: prefs, encoding: "utf8" });
+  if (set.status !== 0) throw new Error(`cannot set QuickTime device: ${set.stderr.trim()}`);
+  qtImport(set.stdout);
+  return previous;
+}
+
+function qtRestoreDevice(previous) {
+  const prefs = qtPrefs();
+  const args = previous
+    ? ["-replace", QT_SELECTION_KEY, "-xml", previous.replace(/^[\s\S]*?<plist[^>]*>\s*|\s*<\/plist>\s*$/g, "")]
+    : ["-remove", QT_SELECTION_KEY];
+  const r = spawnSync("plutil", [...args, "-o", "-", "-"], { input: prefs, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`cannot restore QuickTime device: ${r.stderr.trim()}`);
+  qtImport(r.stdout);
+  if (fs.existsSync(QT_BACKUP)) fs.unlinkSync(QT_BACKUP);
+}
+
+// Start a QuickTime audio recording with the saved device. `new audio recording` opens the
+// recording window but returns no document on macOS 26, so the window is addressed directly.
 function qtStart() {
   return osa(`tell application "QuickTime Player"
   activate
-  set doc to new audio recording
-  set current audio compression of doc to audio compression preset "Maximum"
-  start doc
-  return name of current audio compression of doc
+  new audio recording
+  delay 2
+  set rec to (first document whose name contains "Audio Recording")
+  try
+    set current audio compression of rec to audio compression preset "Maximum"
+  end try
+  start rec
+  return "started"
 end tell`);
 }
 
@@ -68,10 +123,11 @@ async function obsLaunchAndRecord() {
 }
 
 const result = { mode: MODE, build: installedBuild(), started: new Date().toISOString(), steps: [] };
-const previousDefaultInput = sh(L8CTL, ["default-input"]).stdout.trim();
-if (sh(L8CTL, ["default-input", UID]).status !== 0) throw new Error("cannot make our device the default input");
-result.previous_default_input = previousDefaultInput;
 const step = (s) => { log(s); result.steps.push(`${new Date().toISOString()} ${s}`); };
+if (running("QuickTime Player")) qtQuit();
+while (running("QuickTime Player")) await sleep(200);
+const previousSelection = qtSelectDevice(UID);
+step(`QuickTime capture device set to ${UID}`);
 try {
   if (running("QuickTime Player")) qtQuit();
   await ensureObsClosedIdle();
@@ -122,7 +178,10 @@ try {
   result.error = e.message;
   step(`ERROR ${e.message}`);
 }
-if (previousDefaultInput) sh(L8CTL, ["default-input", previousDefaultInput]);
+if (running("QuickTime Player")) qtQuit();
+while (running("QuickTime Player")) await sleep(200);
+qtRestoreDevice(previousSelection);
+step("QuickTime capture device selection restored");
 result.driver_status = driverStatus();
 fs.writeFileSync(RESULTS, JSON.stringify(result, null, 2));
 log(`${MODE}: ${result.pass ? "PASS" : "FAIL"} -> ${RESULTS}`);
