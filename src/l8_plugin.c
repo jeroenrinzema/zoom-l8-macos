@@ -1029,6 +1029,10 @@ static OSStatus L8_StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt
 		pthread_mutex_lock(&dv->zts_mutex);
 		dv->zts_index = -1;
 		pthread_mutex_unlock(&dv->zts_mutex);
+		// HAL's sample times restart with the new anchor: continuity starts fresh
+		pthread_mutex_lock(&gIOTrackMutex);
+		dv->io_last_t = 0;
+		pthread_mutex_unlock(&gIOTrackMutex);
 		if (dv->output)
 			l8_device_set_playing(gDevice, dv->play, true);
 		os_log(plog(), "%{public}s: IO started", dv->key);
@@ -1102,8 +1106,8 @@ static OSStatus L8_BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID 
 	return (d == gDriverRef && device_for(dev)) ? 0 : kAudioHardwareBadObjectError;
 }
 
-// Track the continuity of one device's input reads (see gIOTrackMutex). A device nobody has
-// read for 0.5 s (IO stopped and restarted) starts fresh.
+// Track the continuity of one device's input reads (see gIOTrackMutex). StartIO resets it
+// (sample times restart); a device nobody has read for 0.5 s also starts fresh.
 static void track_io_continuity(hal_device *dv, double sample, UInt32 frames) {
 	double now = l8_host_seconds();
 	double end = sample + frames;
