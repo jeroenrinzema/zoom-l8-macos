@@ -51,11 +51,22 @@ def main():
     }
     gap = base[:cut] + [(0, 0)] * 4800 + base[cut + 4800:]  # 100 ms deliberate gap
     far = RATE * 3 + 77
+    def click(frames, at):
+        l, r = frames[at]
+        return frames[:at] + [(min(l + 20000000, 2**31 - 1), r)] + frames[at + 1:]
+    onset = [(0, 0)] * 1920 + click(tone(RATE * 2, 1920), 720)
+    late_click = click(onset, RATE * 2)
     gap_cases = {
         "expected_gap": (gap, ["--expect-gaps", "1", "--max-gap-ms", "250"], 0),
         "gap_too_long": (gap, ["--expect-gaps", "1", "--max-gap-ms", "50"], 1),
         "unexpected_second_gap": (gap[:far] + [(0, 0)] * 960 + gap[far:], ["--expect-gaps", "1", "--max-gap-ms", "250"], 1),
         "gap_plus_dropped_frame": (gap[:far] + gap[far + 1:], ["--expect-gaps", "1", "--max-gap-ms", "250"], 1),
+        # recorder start-up: 40 ms of silence, then the tone with a click 15 ms after its onset
+        "onset_click_unsettled": (onset, [], 1),
+        "onset_click_settled": (onset, ["--settle-ms", "100"], 0),
+        # settling covers only the start: later glitches still fail
+        "late_click_settled": (late_click, ["--settle-ms", "100"], 1),
+        "late_dropped_frame_settled": (base[:cut] + base[cut + 1:], ["--settle-ms", "100"], 1),
     }
     failures = 0
     with tempfile.TemporaryDirectory() as d:

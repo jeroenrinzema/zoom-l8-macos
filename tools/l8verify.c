@@ -1,7 +1,11 @@
 // l8verify: verify a recording that carries known continuous sine tones.
 //
 //   l8verify file.wav --tone CH:HZ [--tone CH:HZ ...] [--min-dbfs -40] [--max-events 50]
-//            [--expect-gaps N --max-gap-ms MS]
+//            [--expect-gaps N --max-gap-ms MS] [--settle-ms MS]
+//
+// --settle-ms: skip the discontinuity and phase-step tests for MS milliseconds after the
+// tone starts or resumes after a dropout (default 0). For recorders whose encoder ramps in
+// at the start (QuickTime's AAC), not for hiding glitches inside a recording.
 //
 // --expect-gaps: the recording contains exactly N deliberate interruptions (e.g. forced
 // USB losses). Each must be a clean silence of at most MS milliseconds; discontinuities
@@ -41,6 +45,7 @@ typedef struct {
 	size_t cap;
 	double first_tone_s;
 	double resid_rms_sum;
+	uint64_t onset_pos; // sample position where the tone last started or resumed
 } tone_t;
 
 typedef struct {
@@ -142,7 +147,7 @@ int main(int argc, char **argv) {
 	}
 	tone_t tones[MAX_TONES];
 	int nt = 0, max_events = 50, expect_gaps = 0;
-	double max_gap_ms = 0;
+	double max_gap_ms = 0, settle_ms = 0;
 	double min_dbfs = -40;
 	for (int i = 2; i < argc; i++) {
 		if (!strcmp(argv[i], "--tone") && i + 1 < argc && nt < MAX_TONES) {
@@ -157,6 +162,8 @@ int main(int argc, char **argv) {
 			expect_gaps = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--max-gap-ms") && i + 1 < argc) {
 			max_gap_ms = atof(argv[++i]);
+		} else if (!strcmp(argv[i], "--settle-ms") && i + 1 < argc) {
+			settle_ms = atof(argv[++i]);
 		} else if (!strcmp(argv[i], "--max-events") && i + 1 < argc) {
 			max_events = atoi(argv[++i]);
 		} else {
@@ -273,11 +280,14 @@ int main(int argc, char **argv) {
 			// Blocks at the tone onset or right after a dropout contain a level change by
 			// construction (the dropout itself is already reported); skip their spike test.
 			bool boundary = T->first_tone_s < 0 || (T->blocks >= 2 && T->amps[T->blocks - 2] < min_amp);
+			if (boundary)
+				T->onset_pos = pos;
 			if (T->first_tone_s < 0)
 				T->first_tone_s = (double)pos / w.rate;
+			bool settling = (double)(pos - T->onset_pos) < settle_ms * w.rate / 1000.0;
 			T->amp_sum += amp;
 			// A clean tone leaves only noise; a discontinuity leaves a spike. Threshold: 2% of amplitude.
-			if (!boundary && rmax > 0.02 * amp) {
+			if (!boundary && !settling && rmax > 0.02 * amp) {
 				T->glitch_blocks++;
 				T->flags[T->blocks - 1] |= 1;
 				if (events < max_events) {
@@ -286,7 +296,7 @@ int main(int argc, char **argv) {
 					events++;
 				}
 			}
-			if (T->blocks >= 2 && T->amps[T->blocks - 2] >= min_amp) {
+			if (!settling && T->blocks >= 2 && T->amps[T->blocks - 2] >= min_amp) {
 				double dp = remainder(ph - T->phases[T->blocks - 2], 2 * M_PI);
 				// slow drift moves phase by far less than 0.05 rad per 10 ms block
 				if (fabs(dp) > 0.05) {

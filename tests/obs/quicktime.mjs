@@ -91,20 +91,40 @@ function qtStart() {
 end tell`);
 }
 
-// Stop the recording and save it (QuickTime opens the result as a new front document).
-function qtStopAndSave(file) {
+// Stop the recording and save it. QuickTime then shows the take as document "Untitled"
+// (after a short "Finishing Recording" phase) and saves it as a package
+// "<file>.qtpxcomposition" holding "Audio Recording.m4a". Returns that audio file's path,
+// or null if it did not appear.
+async function qtStopAndSave(file) {
   osa(`tell application "QuickTime Player"
-  set rec to (first document whose name contains "Audio Recording")
-  stop rec
+  stop (first document whose name contains "Audio Recording")
 end tell`);
-  spawnSync("sleep", ["3"]);
+  for (const t0 = Date.now(); ; await sleep(500)) {
+    let r;
+    try {
+      r = osa(`tell application "QuickTime Player"
+  if (count of documents) is 0 then return "none"
+  set d to document 1
+  if name of d contains "Audio Recording" then return "busy"
+  return (duration of d) as text
+end tell`);
+    } catch (e) {
+      r = e.message; // transient while QuickTime finishes the take
+    }
+    if (Number.parseFloat(r.replace(",", ".")) > 0) break;
+    if (Date.now() - t0 > 60000) throw new Error(`QuickTime did not finish the recording (${r})`);
+  }
   osa(`tell application "QuickTime Player"
-  set doc to front document
-  save doc in POSIX file "${file}"
-  close doc saving no
+  save document 1 in POSIX file "${file}"
+  close document 1 saving no
 end tell`, 120000);
-  return fs.existsSync(file);
+  const audio = path.join(`${file}.qtpxcomposition`, "Audio Recording.m4a");
+  for (const t0 = Date.now(); !fs.existsSync(audio) && Date.now() - t0 < 30000; ) await sleep(500);
+  return fs.existsSync(audio) ? audio : null;
 }
+
+// QuickTime's AAC encoder ramps in during the first tens of milliseconds of a take.
+const QT_VERIFY = ["--settle-ms", "100"];
 
 function qtQuit() {
   spawnSync("osascript", ["-e", 'tell application "QuickTime Player" to quit'], { timeout: 10000 });
@@ -141,10 +161,10 @@ try {
     result.obs_cycles_pass = r.status === 0;
     step(`OBS cycles while QuickTime recorded: ${r.status === 0 ? "all passed" : "FAILED"} (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
     await sleep(3000);
-    result.qt_saved = qtStopAndSave(qtFile);
+    result.qt_saved = await qtStopAndSave(qtFile);
     qtQuit();
-    result.qt_verify = verifyRecording(qtFile);
-    step(`QuickTime recording ${qtFile}: ${result.qt_verify.pass ? "PASS" : "FAIL"} duration ${result.qt_verify.duration_s}s gaps ${result.qt_verify.gaps}`);
+    result.qt_verify = result.qt_saved ? verifyRecording(result.qt_saved, QT_VERIFY) : { pass: false, error: "not saved" };
+    step(`QuickTime recording ${result.qt_saved}: ${result.qt_verify.pass ? "PASS" : "FAIL"} duration ${result.qt_verify.duration_s}s gaps ${result.qt_verify.gaps}`);
     result.pass = result.obs_cycles_pass && result.qt_verify.pass;
   } else if (MODE === "obs-first") {
     const obs = await obsLaunchAndRecord();
@@ -155,11 +175,11 @@ try {
       const f = path.join(OUT, `obs-first-qt${i}-${Date.now()}.m4a`);
       step(`QuickTime ${i} recording: ${qtStart()}`);
       await sleep(15000);
-      const saved = qtStopAndSave(f);
+      const saved = await qtStopAndSave(f);
       qtQuit();
       while (running("QuickTime Player")) await sleep(200);
-      const v = verifyRecording(f);
-      result.qt.push({ file: f, saved, verify: v });
+      const v = saved ? verifyRecording(saved, QT_VERIFY) : { pass: false, error: "not saved" };
+      result.qt.push({ file: saved, verify: v });
       step(`QuickTime ${i}: ${v.pass ? "PASS" : "FAIL"} duration ${v.duration_s}s`);
     }
     await sleep(5000);
