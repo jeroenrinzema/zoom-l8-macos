@@ -47,15 +47,38 @@ through the mixer hardware. `build/l8verify` fits both tones every 10 ms and fai
 
 ### Bugs found by these tests and fixed
 
-- **Clock-recovery lockout.** Early completions after a stream restart wound the rate estimate up to +694 ppm. With the clock then ahead of the data, every later completion looked like a stall and was skipped, so the loop could never re-lock. Fixed: early errors no longer touch the rate, and a persistent lateness triggers a phase resync. Covered by new unit tests.
+- **Clock-recovery lockout.** Early completions after a stream restart wound the rate estimate up to +694 ppm. With the clock then ahead of the data, every later completion looked like a stall and was skipped, so the loop could never re-lock. First fixed with asymmetric outlier rules; those were later replaced by the windowed-minimum loop (below).
 - **Slow recovery after a stream fault without disconnect.** Recovery waited for a new device object, about 3 s. Fixed: the same device is retried after 20 ms.
 - **OBS start/quit reset the L-8 via Zoom's driver** (found by the soak). Fixed: our driver keeps the device open while streaming.
 - **Wrong OwnedObjects answers.** The class-ID qualifier was ignored. Fixed, and covered by the property test.
 - **Stale loss events.** A loss event from an old USB session could tear down a new one. Fixed: each session gets its own generation number.
+- **Clock stuck in "early" mode inside coreaudiod** (found by the OBS cycles, build 323c67d). In the Core Audio driver helper, USB completions are handled in batches; the asymmetric outlier rules then kept the loop in its early state for ~30 min with a frozen rate, and recordings that started while Spotify launched had misaligned reads in their first seconds. Reproduced in a unit test (batched completions with 50–300 ms stalls: old loop pinned at −300 ppm, 150–190 ms behind the data). Fixed in fd27d9e: the loop is fed the earliest completion of each 100 ms window; batched simulation: rate within 1.4 ppm, at most 2 frames behind the data.
+- **Audio lost while the driver helper is throttled** (found by the OBS cycles, build fd27d9e). While no app does IO, macOS caps the helper's priority, and app launches/quits then delay our USB completions by up to 449 ms (50 of 51 logged stalls began with IO stopped). The 43 ms transfer queue ran dry, L-8 audio was lost, and recordings starting right after had gaps and a clock resync. Fixed in 5813ac6: 683 ms of transfers stay queued at the USB controller, which keeps filling them by DMA during a stall.
 
-### Pending (needs installation into coreaudiod)
+### Installed driver (coreaudiod), hardware, OBS 33.0.3, macOS 26
 
-- 20 OBS quit/relaunch cycles with Spotify, QuickTime and Splitwave closed, and the same with Spotify and Splitwave running.
-- QuickTime recording while OBS restarts, in both launch orders.
-- 3-hour OBS recording with drift measurement. (Driver level: tone frequency error 0.000 ppm against the L-8 clock over 3 h; the L-8 runs at +0.05 ppm against the Mac host clock, measured directly over 60 s; the driver's clock estimate stayed within ±11 ppm with no resyncs.)
+Every cycle: launch OBS with the saved L8Test profile/collection (source = our device), record 30 s, quit, then verify the recording's audio against the driver's diagnostic tones (997 Hz left, 1499 Hz right, routed USB 1/2 → Master) and check the driver's counters for the recording. That the audio came from our driver is shown by the tones (present only on our device's stream, at the expected −19.75 dBFS) and by the driver's frames-read counter covering the recording.
+
+| Build | Variant | Passed | Failures |
+|---|---|---|---|
+| 323c67d | Apps closed | 20/20 | — |
+| 323c67d | Spotify + Splitwave open | 20/20 | — |
+| 323c67d | Spotify launched and quit with OBS | 17/20 | 1 runner bug; 2 misaligned reads at recording start (clock lockout, above) |
+| fd27d9e | Apps closed | 20/20 | — |
+| fd27d9e | Spotify + Splitwave open | 19/20 | one 16-sample skip |
+| fd27d9e | Spotify launched and quit with OBS | 15/20 | 3 misaligned starts, 2 helper stalls (one lost 0.6 s) |
+| **5813ac6** | Spotify launched and quit with OBS | **20/20** | — |
+| **5813ac6** | Apps closed | **20/20** | — |
+| **5813ac6** | Spotify + Splitwave open | **19/20** | one 10 ms block of zeros (below) |
+| **5813ac6** | Splitwave open | **20/20** | — |
+| **5813ac6** | Spotify open | **20/20** | — |
+
+On 5813ac6, across all 100 recordings (99 passed): 0 missing frames, 0 clock resyncs, 0 USB losses, 0 HAL input-time skips or repeats, smallest data margin 889 frames (18.5 ms) beyond any read, no manual intervention. First audio 0.89–1.07 s after launch; OBS exits 144–173 ms after quit.
+
+The one failure on 5813ac6 is a 10 ms block of exact zeros followed by a ≈1536-sample offset, 2.7 s into a recording. Every read HAL made from the driver for that recording was contiguous and complete, and neither coreaudiod nor OBS logged an overload, so the zeros were inserted downstream of the driver (most likely OBS's Core Audio client re-aligning after its IO thread ran late). Not reproduced in 40 further cycles with Splitwave or Spotify open.
+
+### Pending
+
+- QuickTime recording while OBS restarts, in both launch orders. Blocked: QuickTime on the test Mac cannot record from any microphone (the built-in one fails too), probably missing microphone permission. On macOS 26 QuickTime's scripting cannot select a recording device or preset, so the test makes our device the default input for its duration.
+- 3-hour OBS recording with drift measurement. (Driver level, test host: tone frequency error 0.000 ppm against the L-8 clock over 3 h; the L-8 runs at +0.05 ppm against the Mac host clock, measured directly over 60 s.)
 - Physical unplug/replug (needs someone at the mixer).
