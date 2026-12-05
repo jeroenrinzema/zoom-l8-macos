@@ -101,3 +101,16 @@ Other hardware tests on the installed driver:
 QuickTime records from the device saved in its own preferences, not the system default input. On the test Mac that was Zoom's L-8 device, which is idle while our driver owns the L-8, so QuickTime first failed to record at all. The QuickTime test points that saved selection at our Master device for its duration and restores it afterwards. QuickTime files are verified with `l8verify --settle-ms 100`: its AAC encoder ramps in during the first tens of milliseconds of a take (seen as one residual spike 15 ms after the audio starts); later glitches still fail (covered by `tests/verify_selftest.py`).
 
 Live-use notes from these tests: put batteries in the L-8 (or otherwise keep it powered) so a pulled cable does not reboot the mixer, and after any reboot move each fader once before going live. In QuickTime, choose "Zoom L-8 Master (zoom-l8-macos)" in the recording window's microphone menu.
+
+### Playback build dc25e33 (Master + Multitrack inputs, USB 1-2 / USB 3-4 outputs), hardware
+
+| Test | Result |
+|---|---|
+| Install | Default output and alert-sound device unchanged (MacBook speakers); the outputs can be the default output but never the alert device |
+| Loopback, `build/l8loop` (tones into the outputs, recorded back through the L-8's bit-exact USB returns on Multitrack 9–12): USB 1-2 alone, USB 3-4 alone, both for 60 s | **PASS**: every tone returned at −20.00 dBFS (bit-exact), 0 gaps, 0 discontinuities, 0 playback underruns, 0 OUT re-syncs, 0 input misses. Output latency (app writes a sample until the L-8 returns it over USB) **51.6 ms**: the designed 43 ms plus ~9 ms inside the L-8 |
+| 20 OBS cycles while playback on USB 3-4 started and stopped every 3 s (232 starts, each switching the OUT queue between 512 and 16 transfers) | **20/20**; 0 input misses, skips or resyncs, 0 playback underruns |
+| OBS cycles, the five variants of the e307c69 round (Spotify launched with OBS, apps closed, Spotify + Splitwave open, each alone) | **100/100** |
+| Across all 120 cycles of this round | 0 missing frames, 0 HAL skips/repeats, 0 clock resyncs, 0 USB losses |
+| Spotify through Splitwave into USB 1-2 for 2 min | 5.8 M frames played, 0 underruns, no re-syncs; level on the channel 7 return followed the music |
+| Long OBS recording with continuous playback on USB 3-4 throughout (stopped after 1 h 37 m 42 s at the user's request) | Tone continuous for 5,861.5 s: 0 discontinuities, 0 phase steps, frequency error 0.000 ppm, −19.75 dBFS; the last 0.9 s is the tone being switched off before the stop. Audio track 158 ms shorter than video (OBS start offset). Clock error ≤ 0.10 ms; 387 M frames played with 0 underruns and no re-syncs |
+| One capture miss before this round (212 frames, 4.4 ms) | During an earlier run, at the moment Splitwave was launched via Spotlight and reconfigured: the system was heavily loaded and USB capture completions arrived ~37 ms late, beyond the 32 ms input safety offset. Not repeated in the 120 cycles and 97 minutes after it; if it recurs, raise the input safety offset to ~48 ms |
