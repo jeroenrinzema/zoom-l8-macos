@@ -39,8 +39,9 @@ Multitrack channels:
 | 9, 10 | Ch 7 L, Ch 7 R |
 | 11, 12 | Ch 8 L, Ch 8 R |
 
-The L-8 sends these signals in slots 0–11 of each USB frame. Slots 0–1 (Master) and 8–11 (Ch 7, Ch 8) were
-verified on hardware; the order of Ch 1 – Ch 6 (slots 2–7) is not verified yet.
+The L-8 sends these signals in slots 0–11 of each USB frame. All of them were verified on hardware through the
+Multitrack device: Master L/R and Ch 7 L/R with a test tone, inputs 1–6 one at a time (each appeared only on
+its own channel).
 
 Master is the stereo device and the only one that can become the system's default input. In OBS, use
 Master: OBS mixes all channels of a multichannel input down to stereo, so a Multitrack source would sum
