@@ -77,6 +77,9 @@ typedef struct {
 	pthread_mutex_t zts_mutex;
 	int64_t zts_index;
 	uint64_t zts_host;
+	// continuity of the input HAL reads (guarded by gIOTrackMutex)
+	double io_max_end; // furthest sample time any client has read up to
+	double io_last_t;  // host seconds of the latest read
 } hal_device;
 
 // Capture ring channels in slot order; input element n of a device is entry n-1.
@@ -127,18 +130,12 @@ static hal_device *stream_owner(AudioObjectID stream) {
 
 // IO statistics, summed over both devices
 static _Atomic uint64_t gFramesRead, gFramesMissingFuture, gFramesMissingPast, gFramesMissingGap;
-// Continuity of the sample times HAL asks for, per device and client: HAL reads each
-// client's input contiguously unless it skips (IO overload) or the timeline confuses it. A
-// jump here is an audible glitch in that client's recording even when every frame we
-// returned was valid.
-#define kIOTrackSlots 32
-typedef struct {
-	AudioObjectID device; // 0 = free
-	UInt32 client;
-	double next_sample;
-	double last_t;
-} io_track;
-static io_track gIOTrack[kIOTrackSlots]; // IO threads only
+// Continuity of the sample times HAL asks for, per device. HAL reads a device's input as
+// one contiguous sequence; with several clients it splits or repeats ranges between them
+// (e.g. [S, S+344) for one client, [S+344, S+512) for the next), so continuity is a
+// property of the device, not of a client. A read starting past everything read so far
+// means input no client received (a HAL skip, e.g. an IO overload): an audible glitch even
+// when every frame we returned was valid.
 static pthread_mutex_t gIOTrackMutex = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t gIOSkips, gIORepeats, gIOJumpFrames;
 static _Atomic int64_t gIOLastJump;   // frames, + = skipped ahead
@@ -1024,43 +1021,38 @@ static OSStatus L8_BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID 
 	return (d == gDriverRef && device_for(dev)) ? 0 : kAudioHardwareBadObjectError;
 }
 
-// Count jumps in the sample times HAL requests for one client of one device. A client that
-// has not read for 0.5 s (IO stopped and restarted) starts fresh instead of counting a jump.
-static void track_io_continuity(const hal_device *dv, UInt32 client, double sample, UInt32 frames) {
+// Track the continuity of one device's input reads (see gIOTrackMutex). A device nobody has
+// read for 0.5 s (IO stopped and restarted) starts fresh.
+static void track_io_continuity(hal_device *dv, double sample, UInt32 frames) {
 	double now = l8_host_seconds();
+	double end = sample + frames;
 	pthread_mutex_lock(&gIOTrackMutex);
-	io_track *tr = NULL, *oldest = &gIOTrack[0];
-	for (int i = 0; i < kIOTrackSlots; i++) {
-		if (gIOTrack[i].device == dv->id && gIOTrack[i].client == client) {
-			tr = &gIOTrack[i];
-			break;
-		}
-		if (gIOTrack[i].last_t < oldest->last_t)
-			oldest = &gIOTrack[i];
-	}
-	if (tr && now - tr->last_t < 0.5) {
-		double jump = sample - tr->next_sample;
-		if (fabs(jump) >= 0.5) {
+	if (now - dv->io_last_t < 0.5) {
+		double jump = 0;
+		if (sample > dv->io_max_end + 0.5)
+			jump = sample - dv->io_max_end; // input nobody read: skipped
+		else if (sample < dv->io_max_end - kSampleRate)
+			jump = sample - dv->io_max_end; // more than a second back: the timeline went backwards
+		if (jump != 0) {
 			atomic_fetch_add_explicit(jump > 0 ? &gIOSkips : &gIORepeats, 1, memory_order_relaxed);
 			atomic_fetch_add_explicit(&gIOJumpFrames, (uint64_t)llround(fabs(jump)), memory_order_relaxed);
 			atomic_store_explicit(&gIOLastJump, (int64_t)llround(jump), memory_order_relaxed);
 			atomic_store_explicit(&gIOLastJumpT, now, memory_order_relaxed);
-			os_log(plog(), "%{public}s client %u: HAL input time jumped %+.0f frames", dv->key, client, jump);
+			os_log(plog(), "%{public}s: HAL input time jumped %+.0f frames", dv->key, jump);
+			dv->io_max_end = end; // measure later reads against the new position
 		}
+		if (end > dv->io_max_end)
+			dv->io_max_end = end;
+	} else {
+		dv->io_max_end = end;
 	}
-	if (!tr) {
-		tr = oldest;
-		tr->device = dv->id;
-		tr->client = client;
-	}
-	tr->next_sample = sample + frames;
-	tr->last_t = now;
+	dv->io_last_t = now;
 	pthread_mutex_unlock(&gIOTrackMutex);
 }
 
 static OSStatus L8_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 client,
                                  UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *ci, void *main, void *secondary) {
-	(void)secondary;
+	(void)client, (void)secondary;
 	hal_device *dv = device_for(dev);
 	if (d != gDriverRef || !dv || stream != dv->stream)
 		return kAudioHardwareBadObjectError;
@@ -1083,7 +1075,7 @@ static OSStatus L8_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev
 	int64_t mm = atomic_load_explicit(&gIOMinMargin, memory_order_relaxed);
 	if (margin < mm)
 		atomic_store_explicit(&gIOMinMargin, margin, memory_order_relaxed);
-	track_io_continuity(dv, client, sample, frames);
+	track_io_continuity(dv, sample, frames);
 	return 0;
 }
 
