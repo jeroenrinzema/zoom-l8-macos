@@ -20,5 +20,6 @@ chown -R root:wheel "$DST.new"
 chmod -R go-w "$DST.new"
 rm -rf "$DST"
 mv "$DST.new" "$DST"
-launchctl kickstart -kp system/com.apple.audio.coreaudiod
+# launchctl kickstart is refused while SIP is on; launchd restarts coreaudiod after a kill
+killall coreaudiod
 echo "installed $(defaults read "$DST/Contents/Info" CFBundleShortVersionString) to $DST"

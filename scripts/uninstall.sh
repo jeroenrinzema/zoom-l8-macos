@@ -5,5 +5,6 @@
 set -euo pipefail
 DST=/Library/Audio/Plug-Ins/HAL/ZoomL8.driver
 rm -rf "$DST" "$DST.new"
-launchctl kickstart -kp system/com.apple.audio.coreaudiod
+# launchctl kickstart is refused while SIP is on; launchd restarts coreaudiod after a kill
+killall coreaudiod
 echo "removed $DST"

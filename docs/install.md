@@ -43,8 +43,13 @@ sudo scripts/install.sh
 build/l8ctl wait-streaming   # exits 0 once the driver streams from the L-8
 ```
 
+Run it from a location outside `~/Documents`, `~/Desktop` and `~/Downloads`. macOS privacy protection
+stops administrator shells (such as `osascript … with administrator privileges`) from reading those
+folders. Copying `build/ZoomL8.driver` and `scripts/` to `/Users/Shared/…` first works.
+
 `install.sh` copies the bundle, keeps the previously installed version in
-`/Library/Audio/Plug-Ins/HAL-zoom-l8-backup` for rollback, and restarts `coreaudiod`. The restart
+`/Library/Audio/Plug-Ins/HAL-zoom-l8-backup` for rollback, and restarts `coreaudiod` with `killall` (launchd restarts it; `launchctl kickstart` is refused
+while System Integrity Protection is on). The restart
 interrupts all audio on the Mac for about a second; don't run it during an event.
 
 ## Uninstall (administrator)

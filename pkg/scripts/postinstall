@@ -1,4 +1,5 @@
 #!/bin/bash
 # Load the newly installed driver (briefly interrupts all audio).
-launchctl kickstart -kp system/com.apple.audio.coreaudiod
+# launchctl kickstart is refused while SIP is on; launchd restarts coreaudiod after a kill
+killall coreaudiod
 exit 0
