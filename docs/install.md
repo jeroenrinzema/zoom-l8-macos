@@ -85,6 +85,23 @@ L-8 at a time.
 - `build/l8ctl takeover off` disables takeover (persisted by Core Audio). Our driver then only
   streams when the interfaces are free.
 
+### Removing Zoom's driver (optional)
+
+Zoom's driver (package `jp.co.zoom.L-8Audio.installer`, version 1.1.2) installs a single bundle,
+`/Library/Audio/Plug-Ins/HAL/ZOOM L-8 USB Audio.driver`. Removing it takes "ZOOM L-8 Driver" out of
+every device list, ends its resets, and lets our driver open the L-8 without a takeover. The zoom.us
+video app is a different product and is not affected. To remove it while keeping a copy:
+
+```sh
+sudo mkdir -p /Users/Shared/zoom-l8-backup
+sudo mv "/Library/Audio/Plug-Ins/HAL/ZOOM L-8 USB Audio.driver" /Users/Shared/zoom-l8-backup/
+sudo pkgutil --forget jp.co.zoom.L-8Audio.installer
+sudo killall coreaudiod
+```
+
+To restore it, move the bundle back to `/Library/Audio/Plug-Ins/HAL/` and run `sudo killall coreaudiod`
+(or reinstall Zoom's package). Our `uninstall.sh` and `rollback.sh` do not bring Zoom's driver back.
+
 ## Diagnostics
 
 ```sh
